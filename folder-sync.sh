@@ -43,10 +43,19 @@ WORKER_DIR="$STATE/workers"
 HISTORY="$STATE/history.jsonl"
 RUNS_DIR="$STATE/runs"           # 每次同步的文件清单（<run_id>.tsv）与失败输出（<run_id>.err）
 HISTORY_MAX="${FOLDER_SYNC_HISTORY_MAX:-1000}"   # 日志最多保留（也是界面最多显示）的同步记录数
-PATDIR="$STATE/pat.$$"
-PATTERN_INC="$PATDIR/inc"
-PATTERN_EXC="$PATDIR/exc"
-PATTERN_DEL="$PATDIR/del"
+PATDIR=""
+PATTERN_INC=""
+PATTERN_EXC=""
+PATTERN_DEL=""
+
+# 为每次规则加载分配独立临时目录，避免守护进程内多 worker 子 shell 共享 pat.$$ 产生竞态
+init_patdir() {
+  mkdir -p "$STATE" 2>/dev/null || true
+  PATDIR="$(mktemp -d "$STATE/pat.XXXXXX")"
+  PATTERN_INC="$PATDIR/inc"
+  PATTERN_EXC="$PATDIR/exc"
+  PATTERN_DEL="$PATDIR/del"
+}
 
 # ---------- 全局默认（可被 [global] 覆盖） ----------
 G_DEBOUNCE=1
@@ -226,7 +235,7 @@ load_profile() {
   P_DELETE_SCOPE="false"
   P_PROXY=""; P_PROXY_TYPE=""; P_PROXY_HOST=""; P_PROXY_PORT=""
   P_PROXY_USER=""; P_PROXY_PASS=""; P_PROXY_ERR=""; P_PROXY_CMD=""; P_PROXY_HASH=""
-  mkdir -p "$PATDIR" 2>/dev/null || true
+  if [ -z "$PATDIR" ] || [ ! -d "$PATDIR" ]; then init_patdir; fi
   : > "$PATTERN_INC"
   : > "$PATTERN_EXC"
   : > "$PATTERN_DEL"
@@ -361,7 +370,14 @@ build_rsync_rules() {
         # "目录/**"：遍历时排除整个目录（不进入）；按清单推送（--files-from）时不经过目录遍历，
         # 还要用 "目录/**" 直接匹配清单里的文件路径，否则被排除目录里的文件仍会被推上去
         RSYNC_RULES+=( -f "- $(rsync_exclude_pat "$line")" -f "- $line" ) ;;
-      *)  RSYNC_RULES+=( -f "- $(rsync_exclude_pat "$line")" ) ;;
+      */)
+        # "目录/"：同样补 "目录/**" 以拦截 --files-from 清单里的子文件路径
+        RSYNC_RULES+=( -f "- $line" -f "- ${line}**" ) ;;
+      *[*?\[]*)
+        RSYNC_RULES+=( -f "- $line" ) ;;
+      *)
+        # 不含通配符的裸路径（如 /.claude、.codegraph）：同时拦截目录本身及其子文件
+        RSYNC_RULES+=( -f "- $line" -f "- ${line}/**" ) ;;
     esac
   done < "$PATTERN_EXC"
   if [ -s "$PATTERN_INC" ]; then
@@ -372,6 +388,106 @@ build_rsync_rules() {
     done < "$PATTERN_INC"
     RSYNC_RULES+=( -f "- *" )
   fi
+}
+
+# 增量推送前按规则的 exclude / include 预过滤待传清单：
+# 全被规则排除时直接跳过，不必为被排除文件建立 SSH + rsync 连接。
+# 含 [ ] / *** 等复杂语法时采取保守策略（保留交由 rsync 裁定），绝不误删合法文件。
+filter_flist_by_rules() {
+  local flist="$1" local_root="$2" exc_f="$3" inc_f="$4"
+  [ -s "$flist" ] || return 0
+  if [ ! -s "$exc_f" ] && [ ! -s "$inc_f" ]; then return 0; fi
+  perl -e '
+    use strict; use warnings;
+    my ($flist, $root, $excf, $incf) = @ARGV;
+    sub glob_re {
+      my $p = shift;
+      my $out = "";
+      my $i = 0; my $len = length($p);
+      while ($i < $len) {
+        my $c = substr($p, $i, 1);
+        if ($c eq "*" && $i + 1 < $len && substr($p, $i + 1, 1) eq "*") {
+          $out .= ".*"; $i += 2; next;
+        }
+        if ($c eq "*") { $out .= "[^/]*"; }
+        elsif ($c eq "?") { $out .= "[^/]"; }
+        else { $out .= quotemeta($c); }
+        $i++;
+      }
+      return $out;
+    }
+    sub compile_rule {
+      my ($raw, $is_exc) = @_;
+      my $p = $raw;
+      my $op = $is_exc ? "exc" : "inc";
+      if ($is_exc && $p =~ s/^!//) { $op = "inc"; }
+      return ("CONSERVATIVE", undef) if $p =~ /[\[\]]/ || $p =~ /\*\*\*/;
+      my $anch = ($p =~ s{^/}{}) ? 1 : 0;
+      my $pre = $anch ? "^" : "(?:^|/)";
+      my $re;
+      if ($p =~ m{/\*\*$}) {
+        (my $b = $p) =~ s{/\*\*$}{};
+        $re = $pre . glob_re($b) . "(?:/.*)?\$";
+      } elsif ($p =~ m{/$}) {
+        (my $b = $p) =~ s{/$}{};
+        $re = $pre . glob_re($b) . "(?:/.*)?\$";
+      } elsif ($p !~ /[*?]/) {
+        $re = $pre . glob_re($p) . "(?:/.*)?\$";
+      } else {
+        $re = $pre . glob_re($p) . "\$";
+      }
+      return ($op, qr/$re/);
+    }
+    my (@exc, @inc);
+    my $has_inc = 0;
+    if (-s $excf) {
+      open my $fh, "<", $excf or exit 0;
+      while (<$fh>) {
+        s/\r?\n$//; next unless length;
+        my ($op, $re) = compile_rule($_, 1);
+        if ($op eq "CONSERVATIVE") {
+          exit 0 if /^!/;
+          next;
+        }
+        push @exc, [$op, $re];
+      }
+      close $fh;
+    }
+    if (-s $incf) {
+      open my $fh, "<", $incf or exit 0;
+      while (<$fh>) {
+        s/\r?\n$//; next unless length;
+        $has_inc = 1;
+        my ($op, $re) = compile_rule($_, 0);
+        exit 0 if $op eq "CONSERVATIVE";
+        push @inc, $re;
+      }
+      close $fh;
+    }
+    open my $in, "<", $flist or exit 0;
+    my @keep;
+    LINE: while (my $rel = <$in>) {
+      $rel =~ s/\r?\n$//;
+      next unless length $rel;
+      for my $r (@exc) {
+        if ($rel =~ $r->[1]) {
+          next LINE if $r->[0] eq "exc";
+          last;
+        }
+      }
+      if ($has_inc && !-d "$root/$rel") {
+        my $ok = 0;
+        for my $re (@inc) { if ($rel =~ $re) { $ok = 1; last; } }
+        next LINE unless $ok;
+      }
+      push @keep, "$rel\n";
+    }
+    close $in;
+    my $tmp = "$flist.flt.$$";
+    open my $o, ">", $tmp or exit 0;
+    print $o @keep;
+    close $o and rename $tmp, $flist;
+  ' "$flist" "$local_root" "$exc_f" "$inc_f"
 }
 
 # delete_paths 归一化：去 ./ 前缀、开头 /、末尾 /，匹配始终锚定在项目根
@@ -993,11 +1109,32 @@ error_summary() {
     auth)    printf 'SSH 认证失败（检查 key_file / ssh-agent）'; return ;;
     hostkey) printf '主机指纹未受信（先执行 ssh-keyscan 并核对）'; return ;;
   esac
-  line="$(grep -vE '^\s*$|^rsync error: .*\(code|^rsync: \[sender\] write error|connection unexpectedly closed|^Connection closed by UNKNOWN port' "$err" 2>/dev/null | tail -1 | cut -c1-160)"
+  line="$(grep -vE '^\s*$|^rsync error: .*\(code|^rsync: \[sender\] write error|connection unexpectedly closed|^Connection closed by UNKNOWN port' "$err" 2>/dev/null | tr -d '\r' | tail -1 | cut -c1-160)"
   if [ -z "$line" ]; then
     case "$kind" in network) line="SSH 连接中断" ;; *) line="rsync 失败" ;; esac
   fi
   printf '%s（退出码 %s）' "$line" "$rc"
+}
+
+# 控制日志文件体积：超过上限（默认 2 MB）时就地截断保留最新 N 行。
+# 使用覆写原文件而非 rename，保持 inode 不变，避免破坏 launchd 打开的 stdout/stderr 句柄。
+trim_log_file() {
+  local f="$1" max="${2:-2097152}" keep="${3:-5000}" sz tmp
+  [ -f "$f" ] || return 0
+  sz="$(stat -f '%z' "$f" 2>/dev/null || echo 0)"
+  [ "${sz:-0}" -gt "$max" ] || return 0
+  tmp="$(mktemp "$(dirname "$f")/.logtrim.XXXXXX" 2>/dev/null || true)"
+  [ -n "$tmp" ] || return 0
+  if tail -n "$keep" "$f" > "$tmp" 2>/dev/null; then
+    cat "$tmp" > "$f" 2>/dev/null || true
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+}
+
+trim_logs() {
+  trim_log_file "$RUN_LOG"
+  trim_log_file "$SERVICE_LOG"
+  trim_log_file "$SERVICE_ERR"
 }
 
 # 只保留最近 HISTORY_MAX 条记录，并删除界面再也显示不到的文件：
@@ -1052,6 +1189,7 @@ with_history_lock() {
 append_history_locked() {
   printf '%s\n' "$1" >> "$HISTORY"
   prune_history
+  trim_logs
 }
 
 append_history() {
@@ -1096,28 +1234,31 @@ term_progress_loop() {
 # ------------------------------------------------------------------------------
 run_rule() {
   local prof="$1" trigger="$2" list="${3:-}"
+  local PATDIR="" PATTERN_INC="" PATTERN_EXC="" PATTERN_DEL=""
+  init_patdir
   load_profile "$prof"
   validate_profile "$prof"
   # 镜像会删除远端多余文件，remote 指向根目录时绝不执行（不受项目 delete 开关影响）
-  [ "$trigger" = "mirror" ] && [ "$P_REMOTE" = "/" ] &&
+  [ "$trigger" = "mirror" ] && [ "$P_REMOTE" = "/" ] && {
+    rm -rf "$PATDIR" 2>/dev/null || true
     die "[$prof] remote 指向根目录，不能同步到云端（会删除远端多余文件）"
+  }
   ensure_dirs
   build_delete_scope_re
   build_rsync_rules
   # 只有全量同步需要把删除范围限制在 delete_paths；mirror / push 的删除范围由清单决定
   if [ "$trigger" = "full" ]; then build_delete_scope_rules; fi
-  rm -rf "$PATDIR" 2>/dev/null || true
 
   # ---- 每规则锁：不同规则并行，同一规则串行 ----
   exec 9>"$LOCK_DIR/$prof.lock"
   if ! lockf -s -t 0 9; then
     if [ "$OPT_NOWAIT" = "1" ]; then
-      exec 9>&-
+      exec 9>&-; rm -rf "$PATDIR" 2>/dev/null || true
       info "[$prof] 正在同步中，已放弃（--no-wait）"
       return 75
     fi
     info "[$prof] 正在同步中，等待当前同步结束…（可执行 $APP cancel $prof 停止它）"
-    lockf -s 9 || { exec 9>&-; return 1; }
+    lockf -s 9 || { exec 9>&-; rm -rf "$PATDIR" 2>/dev/null || true; return 1; }
   fi
 
   local run_id t0 work run_json last_json names err
@@ -1148,12 +1289,17 @@ run_rule() {
           fi ;;
       esac
     done < <(LC_ALL=C sort -u "$list")
+    # 增量自动推送前先按规则 exclude / include 预过滤，全部被排除时直接跳过，避免无意义 SSH 连接
+    if [ "$trigger" = "change" ]; then
+      filter_flist_by_rules "$flist" "$P_LOCAL" "$PATTERN_EXC" "$PATTERN_INC"
+    fi
     nfiles="$(wc -l < "$flist" | tr -d ' ')"
     if [ "$nfiles" = 0 ]; then
-      exec 9>&-; rm -rf "$work"
+      exec 9>&-; rm -rf "$work" "$PATDIR" 2>/dev/null || true
       return 0
     fi
   fi
+  rm -rf "$PATDIR" 2>/dev/null || true
 
   local src dst sshbin
   sshbin="$(build_ssh_e)"
@@ -1481,19 +1627,49 @@ start_watcher() {
   local p="$1" names="$2"
   load_profile "$p"
   [ -d "$P_LOCAL" ] || return 0
-  local WATCH_ROOT WATCH_LIST WATCH_GEN WATCH_EX=""
+  local WATCH_ROOT WATCH_LIST WATCH_GEN root_re
   WATCH_ROOT="$(cd "$P_LOCAL" && pwd -P)"
   WATCH_LIST="$PEND_DIR/$p.list"
   WATCH_GEN="$PEND_DIR/$p.gen"
-  [ -n "$names" ] && WATCH_EX="^$(ere_escape "$WATCH_ROOT")/(.*/)?($names)(/|$)"
+  root_re="$(ere_escape "$WATCH_ROOT")"
+  # 组装 fswatch -E 扩展正则过滤列表：全局 watch_ignore + 规则内安全排除项（无 ! 重新包含时）
+  # 合并为最多 2 条正则（任意层级 / 根锚定），避免参数冗长并减少每次事件的正则匹配次数
+  local unanch="$names" anch=""
+  if [ -s "$PATTERN_EXC" ] && ! grep -q '^!' "$PATTERN_EXC" 2>/dev/null; then
+    local ex_line ex_base esc_base
+    while IFS= read -r ex_line || [ -n "$ex_line" ]; do
+      [ -n "$ex_line" ] || continue
+      case "$ex_line" in
+        *"/**") ex_base="${ex_line%/**}" ;;
+        */)     ex_base="${ex_line%/}" ;;
+        *)      ex_base="$ex_line" ;;
+      esac
+      [ -n "$ex_base" ] || continue
+      # 含通配符的项留给 run_rule 预过滤和 rsync 处理，无通配符的目录/路径直接在 fswatch 拦截
+      case "$ex_base" in *[*?\[]*) continue ;; esac
+      case "$ex_base" in
+        /*)
+          ex_base="${ex_base#/}"
+          [ -n "$ex_base" ] || continue
+          esc_base="$(ere_escape "$ex_base")"
+          case "|$anch|" in *"|$esc_base|"*) ;; *) anch="${anch}${anch:+|}${esc_base}" ;; esac ;;
+        *)
+          esc_base="$(ere_escape "$ex_base")"
+          case "|$unanch|" in *"|$esc_base|"*) ;; *) unanch="${unanch}${unanch:+|}${esc_base}" ;; esac ;;
+      esac
+    done < "$PATTERN_EXC"
+  fi
+  local watch_ex_args=()
+  [ -n "$unanch" ] && watch_ex_args+=( --exclude "^(/private)?${root_re}/(.*/)?(${unanch})(/|\$)" )
+  [ -n "$anch" ]   && watch_ex_args+=( --exclude "^(/private)?${root_re}/(${anch})(/|\$)" )
   local fifo="$STATE/events.fifo"
   (
     exec 3>&- 8>&- 9>&-
     trap 'exit 0' TERM INT
     burst_n=0; burst_t0=0
     while :; do
-      if [ -n "$WATCH_EX" ]; then
-        fswatch -r --latency "$G_DEBOUNCE" --format '%f|%p' --event-flag-separator=, --exclude "$WATCH_EX" "$WATCH_ROOT"
+      if [ "${#watch_ex_args[@]}" -gt 0 ]; then
+        fswatch -r -E --latency "$G_DEBOUNCE" --format '%f|%p' --event-flag-separator=, "${watch_ex_args[@]}" "$WATCH_ROOT"
       else
         fswatch -r --latency "$G_DEBOUNCE" --format '%f|%p' --event-flag-separator=, "$WATCH_ROOT"
       fi | while IFS= read -r ev; do
@@ -1509,6 +1685,9 @@ start_watcher() {
           *,IsDir,*)
             # 目录只在新建 / 改名 / 删除时记录（推送时递归）；属性变化不触发整目录比对
             case ",$flags," in *,Created,*|*,Renamed,*|*,Removed,*|*,MovedFrom,*|*,MovedTo,*) ;; *) continue ;; esac ;;
+          *,IsFile,*)
+            # 普通文件只响应内容或路径变更，忽略纯属性/属主/xattr 变动
+            case ",$flags," in *,Created,*|*,Updated,*|*,Renamed,*|*,Removed,*|*,MovedFrom,*|*,MovedTo,*) ;; *) continue ;; esac ;;
         esac
         exec 7>"$PEND_DIR/$p.lock"
         lockf -s 7 || exit 1
@@ -1563,7 +1742,7 @@ start_watcher() {
 
 # 监听 git 元数据：切分支 / merge / reset 等大范围改动会改写 .git/HEAD 和 reflog。
 # 事件到达后先等 git 释放 index 锁（checkout 更新工作区期间一直持有），
-# 再确认 1 秒内没有新一轮写入，才触发一次全量。
+# 再确认 1 秒内没有新一轮写入；跳过普通 git commit（不改动工作区），其余才触发全量。
 start_git_watcher() {
   local p="$1" root="$2" fifo="$3"
   local head="$root/.git/HEAD" reflog="$root/.git/logs/HEAD" lock="$root/.git/index.lock"
@@ -1576,6 +1755,8 @@ start_git_watcher() {
     exec 3>&- 8>&- 9>&-
     trap 'exit 0' TERM INT
     last_full=-100
+    prev_head="$(cat "$head" 2>/dev/null || true)"
+    prev_reflog="$(tail -n 1 "$reflog" 2>/dev/null || true)"
     while :; do
       fswatch --latency "$G_DEBOUNCE" "${paths[@]}" 2>/dev/null | while IFS= read -r _; do
         # 等 git 写完工作区；异常残留的锁最多等 10 轮 × 60 秒
@@ -1589,6 +1770,24 @@ start_git_watcher() {
           [ -e "$lock" ] || break
           tries=$((tries + 1))
         done
+        cur_head="$(cat "$head" 2>/dev/null || true)"
+        cur_reflog="$(tail -n 1 "$reflog" 2>/dev/null || true)"
+        if [ "$cur_head" = "$prev_head" ] && [ "$cur_reflog" = "$prev_reflog" ]; then
+          continue
+        fi
+        head_changed=0
+        [ "$cur_head" != "$prev_head" ] && head_changed=1
+        prev_head="$cur_head"
+        prev_reflog="$cur_reflog"
+        if [ "$head_changed" = "0" ] && [ -n "$cur_reflog" ]; then
+          case "$cur_reflog" in
+            *$'\t'*)
+              ref_msg="${cur_reflog#*$'\t'}"
+              case "$ref_msg" in
+                commit:*|'commit (amend):'*|'commit (initial):'*) continue ;;
+              esac ;;
+          esac
+        fi
         # 一次切分支会同时改写 HEAD 和 reflog，3 秒内的重复事件只触发一次
         [ $((SECONDS - last_full)) -lt 3 ] && continue
         last_full=$SECONDS
@@ -1629,10 +1828,12 @@ cmd_daemon() {
       warn "${msg}（该规则不启动）"
     fi
   done
-  rm -rf "$PATDIR" 2>/dev/null || true
-  # 上次异常退出残留的运行状态 / 控制文件
+  [ -n "$PATDIR" ] && rm -rf "$PATDIR" 2>/dev/null || true; PATDIR=""
+  # 清理历史异常退出残留的 pat.* 临时目录与运行状态 / 控制文件
+  find "$STATE" -maxdepth 1 -name 'pat.*' -mmin +10 -exec rm -rf {} + 2>/dev/null || true
   rm -f "$STATUS_DIR"/*.run.json "$CTL_DIR"/* "$WORKER_DIR"/*.pid "$PEND_DIR"/*.full "$PEND_DIR"/*.batch 2>/dev/null || true
   with_history_lock prune_history || true      # 启动时顺手清理日志：裁到上限、删掉不再显示的文件清单
+  trim_logs
   for p in $profs; do : > "$PEND_DIR/$p.list"; printf '0\n' > "$PEND_DIR/$p.gen"; done
 
   # 看门狗：launchd 只对主进程发 TERM；主进程消失时清掉整个进程组
@@ -1673,7 +1874,7 @@ cmd_daemon() {
     daemon_cleanup
     exec 3>&- 2>/dev/null || true
     rm -f "$fifo" "$STATE/daemon.pid"
-    rm -rf "$PATDIR" 2>/dev/null || true
+    [ -n "$PATDIR" ] && rm -rf "$PATDIR" 2>/dev/null || true
     info "[$(ts)] 守护退出"
   }
   trap 'exit 130' INT
@@ -1693,7 +1894,7 @@ cmd_daemon() {
   else
     warn "未安装 fswatch，无法监听本地改动（brew install fswatch）；只能手动全量同步"
   fi
-  rm -rf "$PATDIR" 2>/dev/null || true
+  [ -n "$PATDIR" ] && rm -rf "$PATDIR" 2>/dev/null || true; PATDIR=""
 
   # 配置文件监听：变化后自动重载（等进行中的同步结束）
   local stamp0; stamp0="$(config_stamp)"
@@ -1884,7 +2085,8 @@ cmd_check() {
   need_tools
   local prof rc=0 out r
   for prof in $profs; do
-    load_profile "$prof"; validate_profile "$prof"; build_rsync_rules; build_delete_scope_rules; rm -rf "$PATDIR"
+    load_profile "$prof"; validate_profile "$prof"; build_rsync_rules; build_delete_scope_rules
+    [ -n "$PATDIR" ] && rm -rf "$PATDIR" 2>/dev/null || true; PATDIR=""
     info ""; info "=== [$prof] 差异对比"
     local oargs=()
     [ "$P_DELETE" = true ] || [ "$P_DELETE_SCOPE" = true ] && oargs=( --delete )
@@ -2169,8 +2371,8 @@ cmd_test() {
       return 4
     fi
     local detail
-    detail="$(printf '%s\n' "$out" | grep -vE '^\s*$|^Connection closed by UNKNOWN port' | tail -1)"
-    [ -n "$detail" ] || detail="$(printf '%s\n' "$out" | tail -1)"
+    detail="$(printf '%s\n' "$out" | grep -vE '^\s*$|^Connection closed by UNKNOWN port' | tr -d '\r' | tail -1)"
+    [ -n "$detail" ] || detail="$(printf '%s\n' "$out" | tr -d '\r' | tail -1)"
     info "连接失败（退出码 ${rc}）: ${detail}"
     return 1
   fi
@@ -2228,7 +2430,7 @@ cmd_trust_host() {
   errf="$(mktemp "$STATE/kerr.XXXXXX")"
   fetch_host_keys "$keysf" "$errf"
   keys="$(cat "$keysf" 2>/dev/null || true)"
-  detail="$(grep -vE '^\s*$|^Pseudo-terminal|^Connection closed by UNKNOWN port|^#' "$errf" 2>/dev/null | tail -1 || true)"
+  detail="$(grep -vE '^\s*$|^Pseudo-terminal|^Connection closed by UNKNOWN port|^#' "$errf" 2>/dev/null | tr -d '\r' | tail -1 || true)"
   rm -f "$keysf" "$errf"
   if [ -z "$keys" ]; then
     if [ -n "$P_PROXY" ] && [ -n "$detail" ]; then
@@ -2477,6 +2679,7 @@ cmd_import() {
   local file="${ARGS[0]:-}" work txt added_f skipped_f local_secs n imported added_count local_count newf backup="" mode_name total
   [ -n "$file" ] || die "用法: $APP import <备份文件> [--preview] [--replace]"
   [ -f "$file" ] || die "找不到备份文件: $file"
+  if [ -z "$PATDIR" ] || [ ! -d "$PATDIR" ]; then init_patdir; fi
   work="$PATDIR/import"
   mkdir -p "$work"
   txt="$work/config.conf"; added_f="$work/added"; skipped_f="$work/skipped"
@@ -2877,7 +3080,7 @@ while [ $# -gt 0 ]; do
 done
 
 mkdir -p "$STATE"
-trap 'rm -rf "$PATDIR" 2>/dev/null || true' EXIT
+trap '[ -n "${PATDIR:-}" ] && rm -rf "$PATDIR" 2>/dev/null || true' EXIT
 
 case "$CMD" in
   init)        cmd_init ;;

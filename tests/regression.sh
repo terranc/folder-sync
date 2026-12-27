@@ -257,6 +257,17 @@ echo z > "$L/ex/workerman/new.php"; : > "$RSYNC_CALLS"
 run push "$L/ex/workerman/new.php"
 check "manual push still honors exclude" '[ ! -f "$R/ex/workerman/new.php" ]'
 
+# 排除目录不带 /**（如 /.claude、/sub/dir/）时，增量 --files-from 推送也不能穿透上传
+global_conf; rule baredir "$L/baredir" /baredir 'exclude = /.claude, /sub/dir/, .codegraph'
+mkdir -p "$L/baredir/.claude" "$L/baredir/sub/dir" "$L/baredir/pkg/.codegraph" "$L/baredir/src"
+echo s > "$L/baredir/.claude/settings.json"
+echo d > "$L/baredir/sub/dir/a.txt"
+echo g > "$L/baredir/pkg/.codegraph/idx.db"
+echo ok > "$L/baredir/src/ok.txt"
+run push "$L/baredir/.claude/settings.json" "$L/baredir/sub/dir/a.txt" "$L/baredir/pkg/.codegraph/idx.db" "$L/baredir/src/ok.txt"
+check "bare and trailing-slash directory excludes block nested files in incremental push" \
+  '[ "$result" -eq 0 ] && [ ! -f "$R/baredir/.claude/settings.json" ] && [ ! -f "$R/baredir/sub/dir/a.txt" ] && [ ! -f "$R/baredir/pkg/.codegraph/idx.db" ] && [ -f "$R/baredir/src/ok.txt" ]'
+
 # ---------------------------------------------------------------- mirror（同步到云端）
 global_conf; rule mir "$L/mir" /mir 'enabled = false' 'delete = false' 'exclude = keep/**'
 mkdir -p "$L/mir/sub" "$R/mir/sub" "$R/mir/keep"
@@ -419,6 +430,16 @@ KEEP="$(sed -nE 's/.*"run_id":"([^"]+)".*/\1/p' "$H" | sort | tr '\n' ' ')"
 HAVE="$(ls "$TEST_TMP/state/runs" | grep -v '^inflight' | sed -E 's/\.(tsv|err)$//' | sort | tr '\n' ' ')"
 check "every remaining record still has its file list" '[ "$KEEP" = "$HAVE" ]'
 rm -f "$TEST_TMP/state/runs/inflight.1.tsv"
+
+# 日志文件超过 2 MB 时就地截断（保持 inode 不变，且保留最新行）
+python3 -c 'f=open(r"'"$TEST_TMP"'/state/folder-sync.log","w"); [f.write(f"line {i:06d} " + "x"*300 + "\n") for i in range(8000)]; f.close()'
+INODE_BEFORE="$(stat -f '%i' "$TEST_TMP/state/folder-sync.log")"
+echo trim > "$L/logs/trim.txt"
+run push "$L/logs/trim.txt"
+INODE_AFTER="$(stat -f '%i' "$TEST_TMP/state/folder-sync.log")"
+LINES_AFTER="$(wc -l < "$TEST_TMP/state/folder-sync.log" | tr -d ' ')"
+check "oversized log file is trimmed in place keeping inode and newest lines" \
+  '[ "$INODE_BEFORE" = "$INODE_AFTER" ] && [ "$LINES_AFTER" -le 5010 ] && grep -q "line 007999" "$TEST_TMP/state/folder-sync.log" && ! grep -q "line 000001" "$TEST_TMP/state/folder-sync.log"'
 
 # ---------------------------------------------------------------- 安装（应用调用，--dry-run 不碰 launchctl）/ 开机自启 / 自检
 FAKEAPP="$TEST_TMP/Apps/FolderSync.app"
@@ -811,7 +832,7 @@ check "built-in _proxy tunnel handles HTTP CONNECT, SOCKS5, SOCKS4a, IPv6, auth,
 
 # ---------------------------------------------------------------- 守护：改动即推送 / 即时删除 / 自动重载
 if command -v fswatch >/dev/null 2>&1; then
-  global_conf; rule live "$L/live" /live 'delete = true' 'exclude = runtime/**'; rule keep "$L/keep" /keep
+  global_conf; rule live "$L/live" /live 'delete = true' 'exclude = runtime/**, *.pyc, /.claude'; rule keep "$L/keep" /keep
   rule partiallive "$L/partiallive" /partiallive 'delete = false' 'delete_paths = up'
   rule gitlive "$L/gitlive" /gitlive
   rule burst "$L/burst" /burst
@@ -849,9 +870,32 @@ if command -v fswatch >/dev/null 2>&1; then
   check "local delete inside delete_paths is mirrored" 'wait_for "[ ! -f \"$R/partiallive/up/f.txt\" ]" 80'
   /bin/sleep 2
   check "local delete outside delete_paths is still ignored" '[ -f "$R/partiallive/other/g.txt" ]'
-  mkdir -p "$L/live/runtime"; echo r > "$L/live/runtime/cache.txt"; echo ok > "$L/live/after.txt"
+  mkdir -p "$L/live/runtime" "$L/live/node_modules" "$L/live/.claude"
+  /bin/sleep 0.5
+  : > "$RSYNC_CALLS"
+  echo r > "$L/live/runtime/cache.txt"
+  echo n > "$L/live/node_modules/pkg.js"
+  echo c > "$L/live/.claude/local.json"
+  echo p > "$L/live/temp.pyc"
+  /bin/sleep 2
+  check "watch_ignore and excluded paths/globs trigger zero rsync calls" \
+    '[ ! -s "$RSYNC_CALLS" ] && [ ! -f "$R/live/runtime/cache.txt" ] && [ ! -f "$R/live/node_modules/pkg.js" ] && [ ! -f "$R/live/.claude/local.json" ] && [ ! -f "$R/live/temp.pyc" ]'
+  echo ok > "$L/live/after.txt"
   wait_for "[ -f \"$R/live/after.txt\" ]" 80
   check "changes inside a rule-excluded dir are not pushed" '[ ! -f "$R/live/runtime/cache.txt" ]'
+
+  # 多规则并发增量同步不应出现共享 PATDIR 的 No such file 报错
+  ( echo c1 > "$L/live/conc1.txt" & echo c2 > "$L/keep/conc2.txt" & echo c3 > "$L/partiallive/conc3.txt" & wait )
+  wait_for '[ -f "$R/live/conc1.txt" ] && [ -f "$R/keep/conc2.txt" ] && [ -f "$R/partiallive/conc3.txt" ]' 100
+  check "concurrent multi-rule sync emits no PATDIR race errors" '! grep -q "pat\." "$TEST_TMP/daemon.out"'
+
+  # 普通 git commit 不改动工作区，不应触发多余全量同步
+  echo committed > "$L/gitlive/c.txt"
+  wait_for '[ -f "$R/gitlive/c.txt" ]' 80
+  : > "$RSYNC_CALLS"
+  git -C "$L/gitlive" add c.txt && git -C "$L/gitlive" commit -qm "normal commit"
+  /bin/sleep 3
+  check "ordinary git commit does not trigger a full sync" '! grep -q -- "--no-inc-recursive" "$RSYNC_CALLS"'
 
   # 切分支：git 元数据变化应立即触发一次全量（不依赖逐文件事件）
   : > "$RSYNC_CALLS"
