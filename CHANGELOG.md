@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-27
+
+### Added
+
+- 支持按项目独立配置代理：每个项目可通过 `proxy` 字段单独设置 HTTP、SOCKS5（兼容 `socks://`、`socks5h://`、`socket://`，远端 DNS 解析）或 SOCKS4/4a 代理（如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:7890`），并支持代理认证与 IPv6 地址。
+- 内置 SSH 代理双工转发通道（`_proxy`），带 15 秒握手超时与明确的中文错误提示；代理认证信息通过环境变量传递，避免出现在进程参数中。
+- 项目编辑页新增「代理（可选）」协议选择与地址输入（支持粘贴完整代理 URL 自动识别协议），已配置代理的项目卡片显示对应协议徽章。
+
+### Changed
+
+- 代理项目的 SSH 复用连接（`ControlPath`）按 `(user, host, port, proxy)` 隔离并使用固定短哈希命名，不同代理与直连互不串连，修改代理配置后立即生效，并避免长主机名触发 macOS socket 路径长度上限。
+- 配置代理的项目执行 `trust-host` 获取服务器指纹时，自动通过同一代理通道探测，不再绕过代理直连。
+- `rsync -e` 支持对含空格的 SSH 参数（如 `ProxyCommand`）自动转义；代理认证类错误不再重复重试。
+
 ## [2.6.0] - 2026-11-11
 
 ### Added
