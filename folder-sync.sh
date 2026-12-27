@@ -224,6 +224,8 @@ load_profile() {
   P_USER=""; P_KEY_FILE=""; P_PASSWORD=""; P_DIRECTION="local"
   P_DELETE="false"; P_ENABLED="true"; P_EXTRA=""; P_REMOTE_OWNER=""; P_ENGINE=""
   P_DELETE_SCOPE="false"
+  P_PROXY=""; P_PROXY_TYPE=""; P_PROXY_HOST=""; P_PROXY_PORT=""
+  P_PROXY_USER=""; P_PROXY_PASS=""; P_PROXY_ERR=""; P_PROXY_CMD=""; P_PROXY_HASH=""
   mkdir -p "$PATDIR" 2>/dev/null || true
   : > "$PATTERN_INC"
   : > "$PATTERN_EXC"
@@ -260,12 +262,14 @@ load_profile() {
       exclude|excludes)      add_patterns "$PATTERN_EXC" "$val" ;;
       delete_paths)          add_patterns "$PATTERN_DEL" "$val" ;;
       remote_owner)          P_REMOTE_OWNER="$val" ;;
+      proxy)                 P_PROXY="$val" ;;
     esac
   done < "$CONFIG"
   while [ "$P_LOCAL" != "/" ] && [ "${P_LOCAL%/}" != "$P_LOCAL" ]; do P_LOCAL="${P_LOCAL%/}"; done
   while [ "$P_REMOTE" != "/" ] && [ "${P_REMOTE%/}" != "$P_REMOTE" ]; do P_REMOTE="${P_REMOTE%/}"; done
   # 项目级 delete 开启时 delete_paths 不参与（全部路径都删除）
   [ "$P_DELETE" = "true" ] || [ ! -s "$PATTERN_DEL" ] || P_DELETE_SCOPE="true"
+  [ -z "$P_PROXY" ] || parse_proxy "$P_PROXY" || true
   return 0
 }
 
@@ -293,6 +297,9 @@ check_profile() {
   if [ -n "$P_REMOTE_OWNER" ] &&
      ! printf '%s' "$P_REMOTE_OWNER" | grep -qE '^[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?$'; then
     printf '[%s] remote_owner 格式非法: %s\n' "$p" "$P_REMOTE_OWNER"; return 1
+  fi
+  if [ -n "$P_PROXY_ERR" ]; then
+    printf '[%s] %s\n' "$p" "$P_PROXY_ERR"; return 1
   fi
   return 0
 }
@@ -459,7 +466,365 @@ build_delete_scope_rules() {
   RSYNC_RULES+=( -f "P **" )
 }
 
-ssh_sock() { printf '%s/ssh/cm-%s@%s:%s' "$STATE" "$P_USER" "$P_HOST" "${P_PORT:-22}"; }
+resolve_self_abs() {
+  local s="$SELF"
+  case "$s" in
+    */*) printf '%s/%s' "$(cd "$(dirname "$s")" && pwd)" "$(basename "$s")" ;;
+    *)   command -v "$s" 2>/dev/null || printf '%s' "$s" ;;
+  esac
+}
+
+sh_dquote() {
+  local s="$1"
+  case "$s" in
+    *[!A-Za-z0-9._/@:-]*)
+      s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//\$/\\\$}"; s="${s//\`/\\\`}"
+      printf '"%s"' "$s" ;;
+    *) printf '%s' "$s" ;;
+  esac
+}
+
+rsync_e_quote() {
+  local a="$1"
+  case "$a" in
+    *[[:space:]\'\"]*)
+      case "$a" in
+        *\'*) printf '"%s"' "${a//\"/\\\"}" ;;
+        *)    printf "'%s'" "$a" ;;
+      esac ;;
+    *) printf '%s' "$a" ;;
+  esac
+}
+
+# 解析并校验每项目代理配置：支持 http / socks5（含 socks、socks5h、socket）/ socks4（含 socks4a）
+# 格式：协议://[用户名[:密码]@]地址:端口（IPv6 地址需用 [] 包裹，例如 socks5://[::1]:7890）
+parse_proxy() {
+  P_PROXY_TYPE=""; P_PROXY_HOST=""; P_PROXY_PORT=""; P_PROXY_USER=""; P_PROXY_PASS=""
+  P_PROXY_ERR=""; P_PROXY_CMD=""; P_PROXY_HASH=""
+  local raw="$1"
+  [ -n "$raw" ] || return 0
+  case "$raw" in
+    *[[:space:]]*) P_PROXY_ERR="proxy 不能包含空格: $raw"; return 1 ;;
+  esac
+  case "$raw" in */) raw="${raw%/}" ;; esac
+  case "$raw" in
+    *://*) ;;
+    *) P_PROXY_ERR="proxy 须包含协议与端口，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890"; return 1 ;;
+  esac
+  local scheme rest auth="" hostport host port
+  scheme="$(printf '%s' "${raw%%://*}" | tr '[:upper:]' '[:lower:]')"
+  rest="${raw#*://}"
+  case "$scheme" in
+    http)                        P_PROXY_TYPE="http" ;;
+    socks5|socks5h|socks|socket) P_PROXY_TYPE="socks5" ;;
+    socks4|socks4a)              P_PROXY_TYPE="socks4" ;;
+    https) P_PROXY_ERR="proxy 暂不支持 https://，HTTP 代理请写 http://地址:端口"; return 1 ;;
+    *)     P_PROXY_ERR="不支持的代理协议 ${scheme}://（支持 http、socks5、socks4）"; return 1 ;;
+  esac
+  case "$rest" in
+    */*) P_PROXY_ERR="proxy 不能包含路径: $raw"; return 1 ;;
+  esac
+  case "$rest" in
+    *@*)
+      auth="${rest%@*}"
+      hostport="${rest##*@}"
+      case "$auth" in
+        *:*) P_PROXY_USER="${auth%%:*}"; P_PROXY_PASS="${auth#*:}" ;;
+        *)   P_PROXY_USER="$auth"; P_PROXY_PASS="" ;;
+      esac ;;
+    *) hostport="$rest" ;;
+  esac
+  case "$hostport" in
+    \[*\]:*)
+      host="${hostport#\[}"; host="${host%%\]*}"
+      port="${hostport##*\]:}"
+      case "$host" in ''|*[!0-9A-Fa-f:.]*) P_PROXY_ERR="proxy IPv6 地址格式非法: $raw"; return 1 ;; esac ;;
+    \[*\])
+      P_PROXY_ERR="proxy 缺少端口号，例如 ${scheme}://${hostport}:7890"; return 1 ;;
+    *:*)
+      host="${hostport%:*}"
+      port="${hostport##*:}"
+      case "$host" in *:*) P_PROXY_ERR="IPv6 代理地址请用方括号包裹，例如 ${scheme}://[::1]:7890"; return 1 ;; esac
+      case "$host" in ''|*[!A-Za-z0-9._-]*) P_PROXY_ERR="proxy 主机地址格式非法: $raw"; return 1 ;; esac ;;
+    *)
+      P_PROXY_ERR="proxy 缺少端口号，例如 ${scheme}://${hostport:-127.0.0.1}:7890"; return 1 ;;
+  esac
+  case "$port" in
+    ''|*[!0-9]*) P_PROXY_ERR="proxy 端口必须是 1-65535 的数字: $raw"; return 1 ;;
+  esac
+  if [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
+    P_PROXY_ERR="proxy 端口必须在 1-65535 之间: $raw"; return 1
+  fi
+  P_PROXY_HOST="$host"
+  P_PROXY_PORT="$((10#$port))"
+  local norm="${P_PROXY_TYPE}://${auth:+${auth}@}${host}:${P_PROXY_PORT}"
+  P_PROXY_HASH="$(printf '%s' "$norm" | shasum | cut -c1-8)"
+  local self_q
+  self_q="$(sh_dquote "$(resolve_self_abs)")"
+  P_PROXY_CMD="/bin/bash ${self_q} _proxy ${P_PROXY_TYPE} ${P_PROXY_HOST} ${P_PROXY_PORT} %h %p"
+  return 0
+}
+
+# 内置 SSH ProxyCommand 通道（支持 HTTP CONNECT / SOCKS5 / SOCKS4a，含 IPv6、可选认证与握手超时）
+# 用法: folder-sync _proxy <http|socks5|socks4> <proxy_host> <proxy_port> <target_host> <target_port>
+# 认证信息通过环境变量 FS_PROXY_USER / FS_PROXY_PASS 传入，避免出现在进程参数里
+cmd_proxy_connect() {
+  [ "$#" -eq 5 ] || die "用法: $APP _proxy <http|socks5|socks4> <proxy_host> <proxy_port> <target_host> <target_port>"
+  exec perl -e '
+    use strict;
+    use warnings;
+    use IO::Socket::IP;
+    use Socket qw(AF_INET AF_INET6 inet_pton);
+    use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
+    use Errno qw(EAGAIN EWOULDBLOCK EINTR);
+    use MIME::Base64 qw(encode_base64);
+    use Time::HiRes qw(time);
+
+    my ($type, $phost, $pport, $thost, $tport) = @ARGV;
+    my $timeout = ($ENV{FS_PROXY_TIMEOUT} // "") =~ /^\d+(?:\.\d+)?$/ ? $ENV{FS_PROXY_TIMEOUT} + 0 : 15;
+    $timeout = 15 if $timeout <= 0;
+    sub urldec { my $s = shift; return "" unless defined $s; $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg; return $s; }
+    my $user = urldec($ENV{FS_PROXY_USER});
+    my $pass = urldec($ENV{FS_PROXY_PASS});
+    my $has_auth = ($user ne "" || $pass ne "");
+    my $pdisp = ($phost =~ /:/ && $phost !~ /^\[/) ? "[$phost]:$pport" : "$phost:$pport";
+
+    my $deadline = time() + $timeout;
+    my $sock = IO::Socket::IP->new(
+      PeerHost => $phost,
+      PeerPort => $pport,
+      Proto    => "tcp",
+      Timeout  => $timeout,
+    ) or die "代理连接失败（${pdisp}）: $!\n";
+    binmode($sock); binmode(STDIN); binmode(STDOUT);
+    $SIG{PIPE} = "IGNORE";
+
+    sub wait_rw {
+      my ($fh, $is_w) = @_;
+      while (1) {
+        my $rem = $deadline - time();
+        die "代理握手超时（${pdisp}）\n" if $rem <= 0;
+        my $vec = ""; vec($vec, fileno($fh), 1) = 1;
+        my $n = $is_w ? select(undef, my $wout = $vec, undef, $rem)
+                      : select(my $rout = $vec, undef, undef, $rem);
+        next if $n < 0 && $! == EINTR;
+        die "代理握手超时（${pdisp}）\n" if $n <= 0;
+        return;
+      }
+    }
+    sub write_all {
+      my ($fh, $data) = @_;
+      while (length($data) > 0) {
+        wait_rw($fh, 1);
+        my $w = syswrite($fh, $data);
+        next if !defined($w) && $! == EINTR;
+        die "代理写入失败（${pdisp}）: $!\n" unless defined $w;
+        substr($data, 0, $w, "");
+      }
+    }
+    sub read_exact {
+      my ($fh, $need) = @_;
+      my $buf = "";
+      while (length($buf) < $need) {
+        wait_rw($fh, 0);
+        my $r = sysread($fh, my $chunk, $need - length($buf));
+        next if !defined($r) && $! == EINTR;
+        die "代理读取失败（${pdisp}）: $!\n" unless defined $r;
+        die "代理意外断开连接（${pdisp}）\n" if $r == 0;
+        $buf .= $chunk;
+      }
+      return $buf;
+    }
+
+    my $leftover = "";
+    my $clean_thost = $thost;
+    $clean_thost =~ s/^\[(.*)\]$/$1/;
+
+    if ($type eq "http") {
+      my $auth_host = ($clean_thost =~ /:/) ? "[$clean_thost]:$tport" : "$clean_thost:$tport";
+      my $req = "CONNECT $auth_host HTTP/1.1\r\nHost: $auth_host\r\nProxy-Connection: Keep-Alive\r\n";
+      if ($has_auth) {
+        $req .= "Proxy-Authorization: Basic " . encode_base64("$user:$pass", "") . "\r\n";
+      }
+      $req .= "\r\n";
+      write_all($sock, $req);
+      my $buf = "";
+      my $hdr = "";
+      while (1) {
+        wait_rw($sock, 0);
+        my $r = sysread($sock, my $chunk, 4096);
+        next if !defined($r) && $! == EINTR;
+        die "代理读取失败（${pdisp}）: $!\n" unless defined $r;
+        die "HTTP 代理意外断开连接（${pdisp}）\n" if $r == 0;
+        $buf .= $chunk;
+        if ($buf =~ /\A(.*?)(?:\r\n\r\n|\n\n)(.*)\z/s) {
+          ($hdr, $leftover) = ($1, $2);
+          last;
+        }
+        die "HTTP 代理响应头过大（${pdisp}）\n" if length($buf) > 32768;
+      }
+      my ($status_line) = split /\r?\n/, $hdr, 2;
+      $status_line //= "";
+      if ($status_line =~ m{^HTTP/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$}) {
+        my ($code, $reason) = ($1, $2 // "");
+        $reason =~ s/\s+$//;
+        if ($code != 200) {
+          die "HTTP 代理需要认证或认证失败（HTTP 407）\n" if $code == 407;
+          die "HTTP 代理拒绝连接（HTTP $code" . ($reason ne "" ? " $reason" : "") . "）\n";
+        }
+      } else {
+        die "HTTP 代理返回无效响应（${pdisp}）: $status_line\n";
+      }
+    } elsif ($type eq "socks5") {
+      write_all($sock, $has_auth ? "\x05\x02\x00\x02" : "\x05\x01\x00");
+      my ($ver, $method) = unpack("CC", read_exact($sock, 2));
+      die "SOCKS5 代理协议响应无效（${pdisp}）\n" unless $ver == 5;
+      if ($method == 0xFF) {
+        die $has_auth ? "SOCKS5 代理不支持当前认证方式（${pdisp}）\n"
+                      : "SOCKS5 代理需要认证（${pdisp}）\n";
+      } elsif ($method == 0x02) {
+        die "SOCKS5 代理用户名或密码过长\n" if length($user) > 255 || length($pass) > 255;
+        write_all($sock, pack("CC", 1, length($user)) . $user . pack("C", length($pass)) . $pass);
+        my ($aver, $astat) = unpack("CC", read_exact($sock, 2));
+        die "SOCKS5 代理认证失败（${pdisp}）\n" unless $aver == 1 && $astat == 0;
+      } elsif ($method != 0x00) {
+        die "SOCKS5 代理返回不支持的认证方式: $method\n";
+      }
+      my ($atyp, $addr);
+      if (defined(my $ip4 = inet_pton(AF_INET, $clean_thost))) {
+        ($atyp, $addr) = (1, $ip4);
+      } elsif (defined(my $ip6 = inet_pton(AF_INET6, $clean_thost))) {
+        ($atyp, $addr) = (4, $ip6);
+      } else {
+        die "目标主机名过长: $clean_thost\n" if length($clean_thost) > 255;
+        ($atyp, $addr) = (3, pack("C", length($clean_thost)) . $clean_thost);
+      }
+      write_all($sock, pack("CCCC", 5, 1, 0, $atyp) . $addr . pack("n", $tport));
+      my ($rver, $rep, undef, $ratyp) = unpack("CCCC", read_exact($sock, 4));
+      die "SOCKS5 代理协议响应无效（${pdisp}）\n" unless $rver == 5;
+      if ($rep != 0) {
+        my %err = (
+          1 => "代理服务器内部错误", 2 => "代理规则禁止连接", 3 => "网络不可达",
+          4 => "目标主机不可达", 5 => "目标拒绝连接", 6 => "连接超时",
+          7 => "不支持的命令", 8 => "不支持的地址类型",
+        );
+        my $why = $err{$rep} // "错误码 $rep";
+        die "SOCKS5 代理连接失败（${pdisp}）: $why\n";
+      }
+      if ($ratyp == 1) { read_exact($sock, 6); }
+      elsif ($ratyp == 4) { read_exact($sock, 18); }
+      elsif ($ratyp == 3) {
+        my ($dlen) = unpack("C", read_exact($sock, 1));
+        read_exact($sock, $dlen + 2);
+      } else {
+        die "SOCKS5 代理返回无效地址类型: $ratyp\n";
+      }
+    } elsif ($type eq "socks4") {
+      my $ip4 = inet_pton(AF_INET, $clean_thost);
+      my $is_4a = 0;
+      if (!defined $ip4) {
+        die "SOCKS4 代理不支持 IPv6 目标地址，请改用 SOCKS5 或 HTTP\n"
+          if defined inet_pton(AF_INET6, $clean_thost);
+        $ip4 = "\x00\x00\x00\x01";
+        $is_4a = 1;
+      }
+      my $req = pack("CCn", 4, 1, $tport) . $ip4 . $user . "\x00" . ($is_4a ? "$clean_thost\x00" : "");
+      write_all($sock, $req);
+      my ($vn, $cd) = unpack("CC", read_exact($sock, 8));
+      if ($cd != 90) {
+        my %err = (91 => "连接被拒绝或失败", 92 => "无法连接 identd", 93 => "用户身份不匹配");
+        my $why = $err{$cd} // "错误码 $cd";
+        die "SOCKS4 代理连接失败（${pdisp}）: $why\n";
+      }
+    } else {
+      die "不支持的代理类型: $type\n";
+    }
+
+    # 非阻塞双工转发：读写分离缓冲，避免双端大流量时死锁
+    sub set_nb {
+      my $fh = shift;
+      my $fl = fcntl($fh, F_GETFL, 0);
+      fcntl($fh, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
+    }
+    set_nb($sock); set_nb(\*STDIN); set_nb(\*STDOUT);
+
+    my $in_fd = fileno(STDIN);
+    my $out_fd = fileno(STDOUT);
+    my $s_fd = fileno($sock);
+    my $to_sock = "";
+    my $to_out = $leftover;
+    my ($in_eof, $sock_eof, $sock_shut_wr) = (0, 0, 0);
+    my $MAX_BUF = 262144;
+
+    while (1) {
+      if ($in_eof && length($to_sock) == 0 && !$sock_shut_wr) {
+        shutdown($sock, 1);
+        $sock_shut_wr = 1;
+      }
+      last if $sock_eof && length($to_out) == 0;
+      my ($rin, $win) = ("", "");
+      vec($rin, $in_fd, 1) = 1 if !$in_eof && length($to_sock) < $MAX_BUF;
+      vec($rin, $s_fd, 1)  = 1 if !$sock_eof && length($to_out) < $MAX_BUF;
+      vec($win, $s_fd, 1)  = 1 if length($to_sock) > 0;
+      vec($win, $out_fd, 1) = 1 if length($to_out) > 0;
+      last if $rin eq "" && $win eq "";
+      my $n = select(my $rout = $rin, my $wout = $win, undef, undef);
+      next if $n < 0 && $! == EINTR;
+      last if $n < 0;
+
+      my ($got_in, $got_sock) = (0, 0);
+      if (vec($rout, $in_fd, 1)) {
+        my $r = sysread(STDIN, my $c, 65536);
+        if (!defined $r) {
+          $in_eof = 1 unless $! == EAGAIN || $! == EWOULDBLOCK || $! == EINTR;
+        } elsif ($r == 0) {
+          $in_eof = 1;
+        } else {
+          $to_sock .= $c;
+          $got_in = 1;
+        }
+      }
+      if (vec($rout, $s_fd, 1)) {
+        my $r = sysread($sock, my $c, 65536);
+        if (!defined $r) {
+          $sock_eof = 1 unless $! == EAGAIN || $! == EWOULDBLOCK || $! == EINTR;
+        } elsif ($r == 0) {
+          $sock_eof = 1;
+        } else {
+          $to_out .= $c;
+          $got_sock = 1;
+        }
+      }
+      if (length($to_sock) > 0 && (vec($wout, $s_fd, 1) || $got_in)) {
+        my $w = syswrite($sock, $to_sock);
+        if (defined $w) {
+          substr($to_sock, 0, $w, "") if $w > 0;
+        } elsif ($! != EAGAIN && $! != EWOULDBLOCK && $! != EINTR) {
+          $to_sock = ""; $in_eof = 1; $sock_shut_wr = 1;
+        }
+      }
+      if (length($to_out) > 0 && (vec($wout, $out_fd, 1) || $got_sock)) {
+        my $w = syswrite(STDOUT, $to_out);
+        if (defined $w) {
+          substr($to_out, 0, $w, "") if $w > 0;
+        } elsif ($! != EAGAIN && $! != EWOULDBLOCK && $! != EINTR) {
+          last;
+        }
+      }
+    }
+    exit 0;
+  ' "$@"
+}
+
+ssh_sock() {
+  if [ -n "$P_PROXY_HASH" ]; then
+    local k
+    k="$(printf '%s@%s:%s|%s' "$P_USER" "$P_HOST" "${P_PORT:-22}" "$P_PROXY_HASH" | shasum | cut -c1-16)"
+    printf '%s/ssh/cm-p%s' "$STATE" "$k"
+  else
+    printf '%s/ssh/cm-%s@%s:%s' "$STATE" "$P_USER" "$P_HOST" "${P_PORT:-22}"
+  fi
+}
 
 build_ssh_argv() {
   SSH_ARGS=( ssh -p "${P_PORT:-22}" )
@@ -471,7 +836,14 @@ build_ssh_argv() {
   fi
   if [ "$G_SSH_MULTIPLEX" = "true" ]; then
     mkdir -p "$STATE/ssh"; chmod 700 "$STATE/ssh" 2>/dev/null || true
-    SSH_ARGS+=( -o ControlMaster=auto -o "ControlPath=$STATE/ssh/cm-%r@%h:%p" -o "ControlPersist=$G_SSH_PERSIST" )
+    if [ -n "$P_PROXY_HASH" ]; then
+      SSH_ARGS+=( -o ControlMaster=auto -o "ControlPath=$(ssh_sock)" -o "ControlPersist=$G_SSH_PERSIST" )
+    else
+      SSH_ARGS+=( -o ControlMaster=auto -o "ControlPath=$STATE/ssh/cm-%r@%h:%p" -o "ControlPersist=$G_SSH_PERSIST" )
+    fi
+  fi
+  if [ -n "$P_PROXY_CMD" ]; then
+    SSH_ARGS+=( -o "ProxyCommand=$P_PROXY_CMD" )
   fi
   SSH_ARGS+=( -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15
               -o ServerAliveCountMax=3 -o TCPKeepAlive=yes )
@@ -480,7 +852,7 @@ build_ssh_argv() {
 build_ssh_e() {
   local s="" a
   build_ssh_argv
-  for a in "${SSH_ARGS[@]}"; do s="$s $a"; done
+  for a in "${SSH_ARGS[@]}"; do s="$s $(rsync_e_quote "$a")"; done
   printf '%s' "${s# }"
 }
 
@@ -524,7 +896,7 @@ remote_chown_transferred() {
       case "$rel" in ''|./) continue ;; esac
       printf '%s\0' "$rel"
     done < "$paths_file"
-  } | "${SSH_ARGS[@]}" "$P_USER@$P_HOST" "$remote_cmd"
+  } | FS_PROXY_USER="$P_PROXY_USER" FS_PROXY_PASS="$P_PROXY_PASS" "${SSH_ARGS[@]}" "$P_USER@$P_HOST" "$remote_cmd"
   rc=$?
   set -e
   if [ "$rc" -ne 0 ]; then
@@ -621,7 +993,7 @@ error_summary() {
     auth)    printf 'SSH 认证失败（检查 key_file / ssh-agent）'; return ;;
     hostkey) printf '主机指纹未受信（先执行 ssh-keyscan 并核对）'; return ;;
   esac
-  line="$(grep -vE '^\s*$|^rsync error: .*\(code|^rsync: \[sender\] write error|connection unexpectedly closed' "$err" 2>/dev/null | tail -1 | cut -c1-160)"
+  line="$(grep -vE '^\s*$|^rsync error: .*\(code|^rsync: \[sender\] write error|connection unexpectedly closed|^Connection closed by UNKNOWN port' "$err" 2>/dev/null | tail -1 | cut -c1-160)"
   if [ -z "$line" ]; then
     case "$kind" in network) line="SSH 连接中断" ;; *) line="rsync 失败" ;; esac
   fi
@@ -849,7 +1221,8 @@ run_rule() {
     FS_ECHO="$( [ "$OPT_VERBOSE" = 1 ] && [ "${DAEMON:-0}" != 1 ] && echo 1 )" \
       progress_parser < "$fifo" &
     ppid=$!
-    LC_ALL=C "$RSYNC_BIN" "${args[@]}" "${filter_rules[@]}" "${skip_excl[@]}" -e "$sshbin" \
+    FS_PROXY_USER="$P_PROXY_USER" FS_PROXY_PASS="$P_PROXY_PASS" \
+      LC_ALL=C "$RSYNC_BIN" "${args[@]}" "${filter_rules[@]}" "${skip_excl[@]}" -e "$sshbin" \
       "${extra[@]}" "$src" "$dst" > "$fifo" 2>> "$err" &
     rpid=$!
     local restart=0
@@ -898,7 +1271,7 @@ run_rule() {
       continue
     fi
     if [ "$rc" -eq 255 ] && [ "$attempt" -lt 3 ] && [ "$trigger" != "preview" ] &&
-       ! grep -qiE 'Permission denied|Host key verification failed|REMOTE HOST IDENTIFICATION' "$err"; then
+       ! grep -qiE 'Permission denied|Host key verification failed|REMOTE HOST IDENTIFICATION|代理需要认证|代理认证失败|代理不支持当前认证|代理规则禁止' "$err"; then
       warn "[$prof] 连接被中断（退出码 255），第 ${attempt}/2 次重试"
       ssh_master_drop
       /bin/sleep "$attempt"
@@ -959,7 +1332,13 @@ run_rule() {
     msg="$(error_summary "$kind" "$rc" "$err")"
     line="失败：${msg}"
     cat "$err" >> "$RUN_LOG" 2>/dev/null || true
-    [ "$kind" = hostkey ] && printf '        提示: ssh-keyscan -p %s %s >> %s\n' "${P_PORT:-22}" "$P_HOST" "$G_KNOWN_HOSTS" >&2
+    if [ "$kind" = hostkey ]; then
+      if [ -n "$P_PROXY" ]; then
+        printf '        提示: %s trust-host %s\n' "$APP" "$prof" >&2
+      else
+        printf '        提示: ssh-keyscan -p %s %s >> %s\n' "${P_PORT:-22}" "$P_HOST" "$G_KNOWN_HOSTS" >&2
+      fi
+    fi
   fi
   [ "$OPT_DRY" = 1 ] && line="（预演）${line}"
 
@@ -1441,6 +1820,8 @@ burst_full = 100
 # port = 22
 # user = deploy
 # key_file = ~/.ssh/id_ed25519
+# # 可选：为该项目单独配置代理（支持 http://、socks5://、socks4://）
+# # proxy = http://127.0.0.1:7890
 # # true = 本地删除的文件、全量时远端多余的文件会在远端直接删除（不可恢复）；exclude 的路径永不删除
 # delete = false
 # exclude = .git/**, node_modules/**, .DS_Store
@@ -1508,7 +1889,8 @@ cmd_check() {
     local oargs=()
     [ "$P_DELETE" = true ] || [ "$P_DELETE_SCOPE" = true ] && oargs=( --delete )
     set +e
-    out="$(LC_ALL=C "$RSYNC_BIN" -rlt --no-links --omit-dir-times -n -i "${oargs[@]}" "${RSYNC_RULES[@]}" \
+    out="$(FS_PROXY_USER="$P_PROXY_USER" FS_PROXY_PASS="$P_PROXY_PASS" \
+      LC_ALL=C "$RSYNC_BIN" -rlt --no-links --omit-dir-times -n -i "${oargs[@]}" "${RSYNC_RULES[@]}" \
       -e "$(build_ssh_e)" "$P_LOCAL/" "$P_USER@$P_HOST:$P_REMOTE/" 2>&1)"
     r=$?
     set -e
@@ -1678,9 +2060,9 @@ rules_json() {
     msg="$(check_profile "$p")" || valid=false
     [ "$first" = 1 ] || printf ','
     first=0
-    printf '{"name":%s,"enabled":%s,"local":%s,"remote":%s,"host":%s,"port":%s,"user":%s,"key_file":%s,"delete":%s,"include":%s,"exclude":%s,"delete_paths":%s,"extra":%s,"remote_owner":%s,"valid":%s,"error":%s,"run":%s,"last":%s}' \
+    printf '{"name":%s,"enabled":%s,"local":%s,"remote":%s,"host":%s,"port":%s,"user":%s,"key_file":%s,"proxy":%s,"delete":%s,"include":%s,"exclude":%s,"delete_paths":%s,"extra":%s,"remote_owner":%s,"valid":%s,"error":%s,"run":%s,"last":%s}' \
       "$(json_str "$p")" "$P_ENABLED" "$(json_str "$P_LOCAL")" "$(json_str "$P_REMOTE")" "$(json_str "$P_HOST")" \
-      "$(json_str "${P_PORT:-22}")" "$(json_str "$P_USER")" "$(json_str "$P_KEY_FILE")" "$P_DELETE" \
+      "$(json_str "${P_PORT:-22}")" "$(json_str "$P_USER")" "$(json_str "$P_KEY_FILE")" "$(json_str "$P_PROXY")" "$P_DELETE" \
       "$(json_lines "$PATTERN_INC")" "$(json_lines "$PATTERN_EXC")" "$(json_lines "$PATTERN_DEL")" "$(json_str "$P_EXTRA")" \
       "$(json_str "$P_REMOTE_OWNER")" "$valid" "$(json_str "$msg")" \
       "$(json_file_or_null "$STATUS_DIR/$p.run.json")" "$(json_file_or_null "$STATUS_DIR/$p.last.json")"
@@ -1769,10 +2151,12 @@ cmd_test() {
   local p="${ARGS[0]}"
   is_profile "$p" || die "配置里没有名为 $p 的规则"
   load_profile "$p"
+  [ -z "$P_PROXY_ERR" ] || die "[$p] $P_PROXY_ERR"
   build_ssh_argv
   local out rc
   set +e
-  out="$("${SSH_ARGS[@]}" "$P_USER@$P_HOST" "test -d $(printf '%q' "$P_REMOTE") && echo DIR_OK || echo DIR_MISSING; rsync --version | head -1" 2>&1)"
+  out="$(FS_PROXY_USER="$P_PROXY_USER" FS_PROXY_PASS="$P_PROXY_PASS" \
+    "${SSH_ARGS[@]}" "$P_USER@$P_HOST" "test -d $(printf '%q' "$P_REMOTE") && echo DIR_OK || echo DIR_MISSING; rsync --version | head -1" 2>&1)"
   rc=$?
   set -e
   if [ "$rc" -ne 0 ]; then
@@ -1784,7 +2168,10 @@ cmd_test() {
       info "首次连接 ${P_HOST}：主机指纹未受信，请核对指纹后选择信任"
       return 4
     fi
-    info "连接失败（退出码 ${rc}）: $(printf '%s' "$out" | tail -1)"
+    local detail
+    detail="$(printf '%s\n' "$out" | grep -vE '^\s*$|^Connection closed by UNKNOWN port' | tail -1)"
+    [ -n "$detail" ] || detail="$(printf '%s\n' "$out" | tail -1)"
+    info "连接失败（退出码 ${rc}）: ${detail}"
     return 1
   fi
   case "$out" in *DIR_MISSING*) info "连接成功，但远端目录不存在: $P_REMOTE"; return 2 ;; esac
@@ -1792,7 +2179,39 @@ cmd_test() {
   info "连接成功，远端目录存在，$(printf '%s' "$out" | grep -m1 'rsync')"
 }
 
-# 信任服务器指纹：ssh-keyscan 取回主机公钥，核对指纹后追加到 known_hosts
+# 获取主机公钥：未配置代理时直接用 ssh-keyscan；配置了代理时通过同一条代理通道用 ssh 探测，
+# 不读取本机 known_hosts、不复用连接、不做认证，仅完成密钥交换并把公钥写入临时文件。
+fetch_host_keys() {
+  local keysf="$1" errf="$2" port="${P_PORT:-22}"
+  : > "$keysf"; : > "$errf"
+  if [ -z "$P_PROXY" ]; then
+    ssh-keyscan -T 10 -p "$port" "$P_HOST" 2>"$errf" | grep -v '^#' > "$keysf" || true
+    return 0
+  fi
+  local tmp_kh
+  tmp_kh="$(mktemp "$STATE/kh.XXXXXX")"
+  : > "$tmp_kh"
+  FS_PROXY_USER="$P_PROXY_USER" FS_PROXY_PASS="$P_PROXY_PASS" \
+    ssh -T -p "$port" \
+      -o "ProxyCommand=$P_PROXY_CMD" \
+      -o GlobalKnownHostsFile=/dev/null \
+      -o "UserKnownHostsFile=$tmp_kh" \
+      -o StrictHostKeyChecking=accept-new \
+      -o HashKnownHosts=no \
+      -o ControlMaster=no \
+      -o ControlPath=none \
+      -o BatchMode=yes \
+      -o ConnectTimeout=10 \
+      -o PubkeyAuthentication=no \
+      -o PasswordAuthentication=no \
+      -o KbdInteractiveAuthentication=no \
+      -o PreferredAuthentications=none \
+      "$P_USER@$P_HOST" >/dev/null 2>"$errf" || true
+  grep -v '^#' "$tmp_kh" > "$keysf" 2>/dev/null || true
+  rm -f "$tmp_kh"
+}
+
+# 信任服务器指纹：取回主机公钥，核对指纹后追加到 known_hosts
 #   trust-host <规则> --json            只返回指纹，供界面让用户核对
 #   trust-host <规则> --yes <指纹...>    重新获取并只写入与给定指纹一致的公钥（防止两次获取之间被替换）
 #   trust-host <规则>                   终端交互确认
@@ -1802,10 +2221,21 @@ cmd_trust_host() {
   local p="${ARGS[0]}"
   is_profile "$p" || die "配置里没有名为 $p 的规则"
   load_profile "$p"
+  [ -z "$P_PROXY_ERR" ] || die "[$p] $P_PROXY_ERR"
   [ -n "$G_KNOWN_HOSTS" ] || die "已关闭主机指纹校验（known_hosts 为空），无需信任"
-  local port="${P_PORT:-22}" keys
-  keys="$(ssh-keyscan -T 10 -p "$port" "$P_HOST" 2>/dev/null | grep -v '^#' || true)"
-  [ -n "$keys" ] || die "无法从 ${P_HOST}:${port} 获取主机公钥（检查服务器地址和端口）"
+  local port="${P_PORT:-22}" keys keysf errf detail=""
+  keysf="$(mktemp "$STATE/keys.XXXXXX")"
+  errf="$(mktemp "$STATE/kerr.XXXXXX")"
+  fetch_host_keys "$keysf" "$errf"
+  keys="$(cat "$keysf" 2>/dev/null || true)"
+  detail="$(grep -vE '^\s*$|^Pseudo-terminal|^Connection closed by UNKNOWN port|^#' "$errf" 2>/dev/null | tail -1 || true)"
+  rm -f "$keysf" "$errf"
+  if [ -z "$keys" ]; then
+    if [ -n "$P_PROXY" ] && [ -n "$detail" ]; then
+      die "无法通过代理从 ${P_HOST}:${port} 获取主机公钥: ${detail}"
+    fi
+    die "无法从 ${P_HOST}:${port} 获取主机公钥（检查服务器地址和端口）"
+  fi
   if [ "$OPT_YES" = 1 ]; then
     local want=" ${ARGS[*]:1} " line fp added=0
     [ "${#ARGS[@]}" -ge 2 ] || die "--yes 需要附上已核对的指纹"
@@ -1835,7 +2265,7 @@ cmd_trust_host() {
 
 # ---------------- 配置写入（保留注释、空行、未知字段） ----------------
 
-RULE_KEYS="local remote host port user key_file enabled delete include exclude delete_paths extra remote_owner"
+RULE_KEYS="local remote host port user key_file proxy enabled delete include exclude delete_paths extra remote_owner"
 GLOBAL_KEYS="debounce known_hosts ssh_multiplex watch_ignore"
 
 ini_edit() {
@@ -2409,7 +2839,7 @@ $APP —— 本地 → 远端单向推送（SSH + GNU rsync）
   start / reload / daemon 启动 / 重启守护；前台运行守护
   doctor [--json]         检查运行环境（GNU rsync、fswatch 等）
 
-规则字段: local remote host port user key_file enabled delete include exclude extra remote_owner
+规则字段: local remote host port user key_file proxy enabled delete include exclude delete_paths extra remote_owner
 选项: -p 规则  -n 预演  -v 列出文件  --no-wait 规则正忙时不等待
 TXT
 }
@@ -2418,6 +2848,10 @@ TXT
 
 CMD="${1:-help}"
 if [ $# -gt 0 ]; then shift; fi
+if [ "$CMD" = "_proxy" ]; then
+  cmd_proxy_connect "$@"
+  exit $?
+fi
 while [ $# -gt 0 ]; do
   case "$1" in
     -p|--profile)  OPT_PROFILE="${2:-}"; shift 2 ;;

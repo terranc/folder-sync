@@ -77,8 +77,22 @@ chmod +x "$TEST_TMP/bin/chown"
 cat > "$TEST_TMP/bin/ssh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$SSH_CALLS"
+if [ -n "${SSH_ENV_LOG:-}" ]; then
+  printf 'USER=%s PASS=%s\n' "${FS_PROXY_USER:-}" "${FS_PROXY_PASS:-}" >> "$SSH_ENV_LOG"
+fi
 [ -n "${SSH_STUB_FAIL:-}" ] && exit "$SSH_STUB_FAIL"
 case "$1" in -O) exit 1 ;; esac
+# 模拟通过代理探测主机公钥（trust-host 用 ssh 写入临时 UserKnownHostsFile）
+if [ -n "${SSH_STUB_HOSTKEY:-}" ]; then
+  kh=""
+  for a in "$@"; do
+    case "$a" in UserKnownHostsFile=*) kh="${a#UserKnownHostsFile=}" ;; esac
+  done
+  if [ -n "$kh" ] && [ "$kh" != /dev/null ]; then
+    printf 'example.invalid %s\n' "$(cut -d' ' -f1-2 "$SSH_STUB_HOSTKEY")" > "$kh"
+    exit 255
+  fi
+fi
 while [ $# -gt 1 ]; do shift; done
 remote_cmd="$1"
 case "$remote_cmd" in
@@ -447,6 +461,353 @@ check "trust-host refuses keys that do not match the confirmed fingerprint" '[ "
 run trust-host th --yes "$FP"
 check "trust-host writes the confirmed key to known_hosts" '[ "$result" -eq 0 ] && grep -q "^example.invalid ssh-ed25519 " "$TEST_TMP/known_hosts"'
 : > "$TEST_TMP/known_hosts"; rm -f "$TEST_TMP/bin/ssh-keyscan"
+
+# ---------------------------------------------------------------- 每项目独立代理（HTTP / SOCKS5 / SOCKS4）
+global_conf
+rule pxbad1 "$L/pxbad1" /pxbad1 'proxy = 127.0.0.1:7890'
+run validate -p pxbad1
+check "proxy without scheme is rejected" '[ "$result" -ne 0 ] && contains "proxy 须包含协议与端口"'
+
+global_conf
+rule pxbad2 "$L/pxbad2" /pxbad2 'proxy = http://127.0.0.1'
+run validate -p pxbad2
+check "proxy without port is rejected" '[ "$result" -ne 0 ] && contains "缺少端口号"'
+
+global_conf
+rule pxbad3 "$L/pxbad3" /pxbad3 'proxy = https://127.0.0.1:7890'
+run validate -p pxbad3
+check "https:// proxy scheme is rejected with hint" '[ "$result" -ne 0 ] && contains "暂不支持 https"'
+
+global_conf
+rule pxbad4 "$L/pxbad4" /pxbad4 'proxy = socks5://127.0.0.1:70000'
+run validate -p pxbad4
+check "out-of-range proxy port is rejected" '[ "$result" -ne 0 ] && contains "1-65535"'
+
+global_conf
+rule pxbad5 "$L/pxbad5" /pxbad5 'proxy = socks5://::1:7890'
+run validate -p pxbad5
+check "unbracketed IPv6 proxy is rejected" '[ "$result" -ne 0 ] && contains "方括号"'
+
+global_conf
+sed -i.bak 's/^ssh_multiplex = false$/ssh_multiplex = true/' "$FOLDER_SYNC_CONFIG" && rm -f "$FOLDER_SYNC_CONFIG.bak"
+rule px_direct "$L/px_direct" /px_direct
+rule px_http   "$L/px_http"   /px_http   'proxy = http://127.0.0.1:7890'
+rule px_socks  "$L/px_socks"  /px_socks  'proxy = socket://alice:s3cr3t@127.0.0.1:7890'
+rule px_socks4 "$L/px_socks4" /px_socks4 'proxy = socks4://127.0.0.1:1080'
+rule px_ipv6   "$L/px_ipv6"   /px_ipv6   'proxy = socks5://[::1]:7890'
+run validate
+check "valid HTTP / SOCKS5 (socket alias) / SOCKS4 / IPv6 / auth proxies pass validate" '[ "$result" -eq 0 ]'
+
+run rules --json
+check "rules --json exposes per-project proxy" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); m={r[\"name\"]:r[\"proxy\"] for r in d[\"rules\"]}; assert m[\"px_direct\"]==\"\" and m[\"px_http\"]==\"http://127.0.0.1:7890\" and m[\"px_socks\"]==\"socket://alice:s3cr3t@127.0.0.1:7890\"" "$TEST_TMP/output"'
+
+run rule-set px_direct proxy=socks5://127.0.0.1:7891
+check "rule-set can add proxy to a rule" '[ "$result" -eq 0 ] && grep -q "proxy = socks5://127.0.0.1:7891" "$FOLDER_SYNC_CONFIG"'
+run rule-set px_direct proxy=
+check "rule-set with empty proxy removes it" '[ "$result" -eq 0 ] && ! grep -q "7891" "$FOLDER_SYNC_CONFIG"'
+
+: > "$SSH_CALLS"; : > "$TEST_TMP/ssh.env"
+SSH_ENV_LOG="$TEST_TMP/ssh.env" run test px_direct
+SSH_ENV_LOG="$TEST_TMP/ssh.env" run test px_http
+SSH_ENV_LOG="$TEST_TMP/ssh.env" run test px_socks
+check "each project gets its own ProxyCommand and isolated ControlPath without leaking credentials" 'python3 - <<PY
+lines = open("$SSH_CALLS").read().splitlines()
+envs = open("$TEST_TMP/ssh.env").read().splitlines()
+assert len(lines) == 3, lines
+assert "ProxyCommand=" not in lines[0]
+assert "_proxy http 127.0.0.1 7890 %h %p" in lines[1]
+assert "_proxy socks5 127.0.0.1 7890 %h %p" in lines[2]
+assert "s3cr3t" not in lines[2] and "alice" not in lines[2]
+assert envs[2] == "USER=alice PASS=s3cr3t", envs
+import re
+cps = [re.search(r"ControlPath=(\S+)", l).group(1) for l in lines]
+assert len(set(cps)) == 3, cps
+PY'
+
+# rsync -e 对含空格的 ProxyCommand 正确转义
+echo hi > "$L/px_http/f.txt"
+: > "$RSYNC_CALLS"; run sync px_http
+check "rsync sync with proxy succeeds and passes quoted ProxyCommand" '[ "$result" -eq 0 ] && [ -f "$R/px_http/f.txt" ] && grep -q "_proxy http 127.0.0.1 7890 %h %p" "$RSYNC_CALLS"'
+
+# 代理项目的 trust-host 走 ssh ProxyCommand 而不是裸 ssh-keyscan
+: > "$SSH_CALLS"; : > "$TEST_TMP/known_hosts"
+SSH_STUB_HOSTKEY="$TEST_TMP/hostkey.pub" run trust-host px_http --json
+PFP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprints"][0]["fp"])' "$TEST_TMP/output" 2>/dev/null)"
+check "proxied trust-host --json fetches host key via ProxyCommand" '[ "$result" -eq 0 ] && [ "$PFP" = "$(ssh-keygen -lf "$TEST_TMP/hostkey.pub" | cut -d" " -f2)" ] && grep -q "_proxy http 127.0.0.1 7890 %h %p" "$SSH_CALLS"'
+SSH_STUB_HOSTKEY="$TEST_TMP/hostkey.pub" run trust-host px_http --yes "$PFP"
+check "proxied trust-host --yes writes confirmed key to known_hosts" '[ "$result" -eq 0 ] && grep -q "^example.invalid ssh-ed25519 " "$TEST_TMP/known_hosts"'
+: > "$TEST_TMP/known_hosts"
+
+# 真实本地回环代理端到端测试：HTTP CONNECT / 认证 / coalesced payload / SOCKS5 / SOCKS5认证 / SOCKS4a / IPv6 / 超时 / 拒连
+python3 - "$FS" <<'PY' > "$TEST_TMP/output" 2>&1
+import base64, socket, struct, subprocess, sys, threading
+
+fs = sys.argv[1]
+
+def start_echo_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    def loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                break
+            def handle(conn):
+                try:
+                    conn.sendall(b'SSH-2.0-MockTarget\r\n')
+                    while True:
+                        d = conn.recv(65536)
+                        if not d:
+                            break
+                        conn.sendall(d)
+                finally:
+                    conn.close()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, port
+
+def relay(a, b):
+    def pipe(src, dst):
+        try:
+            while True:
+                d = src.recv(65536)
+                if not d:
+                    break
+                dst.sendall(d)
+        except OSError:
+            pass
+        finally:
+            try: dst.shutdown(socket.SHUT_WR)
+            except OSError: pass
+    t1 = threading.Thread(target=pipe, args=(a, b), daemon=True)
+    t2 = threading.Thread(target=pipe, args=(b, a), daemon=True)
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+    a.close(); b.close()
+
+echo_srv, echo_port = start_echo_server()
+
+# 1. HTTP CONNECT proxy (supports optional Basic auth, coalesced response, and error simulation)
+def start_http_proxy(host='127.0.0.1', family=socket.AF_INET, require_auth=None, coalesce=False, status=None):
+    srv = socket.socket(family, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    seen = []
+    def loop():
+        while True:
+            try: c, _ = srv.accept()
+            except OSError: break
+            def handle(conn):
+                data = b''
+                while b'\r\n\r\n' not in data:
+                    ch = conn.recv(4096)
+                    if not ch: conn.close(); return
+                    data += ch
+                hdr = data.decode('latin1')
+                seen.append(hdr)
+                if status:
+                    conn.sendall(f'HTTP/1.1 {status}\r\n\r\n'.encode())
+                    conn.close(); return
+                if require_auth:
+                    want = 'Proxy-Authorization: Basic ' + base64.b64encode(require_auth.encode()).decode()
+                    if want not in hdr:
+                        conn.sendall(b'HTTP/1.1 407 Proxy Auth Required\r\n\r\n')
+                        conn.close(); return
+                if coalesce:
+                    conn.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\nCOALESCED:')
+                    conn.sendall(conn.recv(1024))
+                    conn.close(); return
+                up = socket.create_connection(('127.0.0.1', echo_port), timeout=5)
+                conn.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+                relay(conn, up)
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, port, seen
+
+# 2. SOCKS5 proxy (supports optional user/pass auth + remote domain ATYP=3)
+def start_socks5_proxy(require_auth=None, reject_rep=None):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    seen = []
+    def recv_exact(c, n):
+        b = b''
+        while len(b) < n:
+            ch = c.recv(n - len(b))
+            if not ch: raise EOFError()
+            b += ch
+        return b
+    def loop():
+        while True:
+            try: c, _ = srv.accept()
+            except OSError: break
+            def handle(conn):
+                try:
+                    ver, nm = recv_exact(conn, 2)
+                    methods = recv_exact(conn, nm)
+                    assert ver == 5
+                    if require_auth:
+                        if 2 not in methods:
+                            conn.sendall(b'\x05\xff'); conn.close(); return
+                        conn.sendall(b'\x05\x02')
+                        av, ul = recv_exact(conn, 2)
+                        u = recv_exact(conn, ul).decode()
+                        pl = recv_exact(conn, 1)[0]
+                        p = recv_exact(conn, pl).decode()
+                        if (u, p) != require_auth:
+                            conn.sendall(b'\x01\x01'); conn.close(); return
+                        conn.sendall(b'\x01\x00')
+                    else:
+                        conn.sendall(b'\x05\x00')
+                    ver, cmd, rsv, atyp = recv_exact(conn, 4)
+                    if atyp == 1:
+                        target = socket.inet_ntoa(recv_exact(conn, 4))
+                    elif atyp == 3:
+                        dl = recv_exact(conn, 1)[0]
+                        target = recv_exact(conn, dl).decode()
+                    elif atyp == 4:
+                        target = socket.inet_ntop(socket.AF_INET6, recv_exact(conn, 16))
+                    tport = struct.unpack('!H', recv_exact(conn, 2))[0]
+                    seen.append((atyp, target, tport))
+                    if reject_rep:
+                        conn.sendall(bytes([5, reject_rep, 0, 1, 0, 0, 0, 0, 0, 0]))
+                        conn.close(); return
+                    up = socket.create_connection(('127.0.0.1', echo_port), timeout=5)
+                    conn.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
+                    relay(conn, up)
+                except Exception:
+                    conn.close()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, port, seen
+
+# 3. SOCKS4a proxy
+def start_socks4_proxy():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    seen = []
+    def read_z(c):
+        b = b''
+        while True:
+            ch = c.recv(1)
+            if not ch or ch == b'\x00': return b.decode()
+            b += ch
+    def loop():
+        while True:
+            try: c, _ = srv.accept()
+            except OSError: break
+            def handle(conn):
+                try:
+                    hdr = b''
+                    while len(hdr) < 8: hdr += conn.recv(8 - len(hdr))
+                    vn, cd, tport = struct.unpack('!BBH', hdr[:4])
+                    ip = hdr[4:8]
+                    user = read_z(conn)
+                    host = read_z(conn) if ip[:3] == b'\x00\x00\x00' and ip[3] != 0 else socket.inet_ntoa(ip)
+                    seen.append((vn, cd, host, tport, user))
+                    up = socket.create_connection(('127.0.0.1', echo_port), timeout=5)
+                    conn.sendall(b'\x00\x5a\x00\x00\x00\x00\x00\x00')
+                    relay(conn, up)
+                except Exception:
+                    conn.close()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, port, seen
+
+def run_proxy(ptype, phost, pport, thost, tport, payload=b'hello-proxy\n', env=None):
+    e = dict(**(env or {}))
+    return subprocess.run(
+        ['/bin/bash', fs, '_proxy', ptype, phost, str(pport), thost, str(tport)],
+        input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, env={**dict(__import__('os').environ), **e}
+    )
+
+# Test HTTP CONNECT (with Host header) + binary payload
+hs, hp, hseen = start_http_proxy()
+big = b'0123456789abcdef' * 4096
+r = run_proxy('http', '127.0.0.1', hp, 'target.internal', echo_port, payload=big)
+assert r.returncode == 0 and r.stdout == b'SSH-2.0-MockTarget\r\n' + big, (r.returncode, len(r.stdout), r.stderr)
+assert f'CONNECT target.internal:{echo_port} HTTP/1.1' in hseen[0] and f'Host: target.internal:{echo_port}' in hseen[0]
+hs.close()
+
+# Test HTTP CONNECT coalesced banner right after headers
+hs2, hp2, _ = start_http_proxy(coalesce=True)
+r = run_proxy('http', '127.0.0.1', hp2, 'target.internal', 22, payload=b'ping')
+assert r.returncode == 0 and r.stdout == b'COALESCED:ping', (r.returncode, r.stdout, r.stderr)
+hs2.close()
+
+# Test HTTP CONNECT Basic Auth (pass + 407 fail)
+hs3, hp3, _ = start_http_proxy(require_auth='bob:p@ss')
+r_fail = run_proxy('http', '127.0.0.1', hp3, 'target.internal', echo_port)
+assert r_fail.returncode != 0 and 'HTTP 407' in r_fail.stderr.decode()
+r_ok = run_proxy('http', '127.0.0.1', hp3, 'target.internal', echo_port, env={'FS_PROXY_USER': 'bob', 'FS_PROXY_PASS': 'p%40ss'})
+assert r_ok.returncode == 0 and r_ok.stdout == b'SSH-2.0-MockTarget\r\nhello-proxy\n'
+hs3.close()
+
+# Test HTTP proxy over IPv6 [::1]
+hs6, hp6, _ = start_http_proxy(host='::1', family=socket.AF_INET6)
+r6 = run_proxy('http', '::1', hp6, 'target.internal', echo_port)
+assert r6.returncode == 0 and r6.stdout == b'SSH-2.0-MockTarget\r\nhello-proxy\n', r6.stderr
+hs6.close()
+
+# Test SOCKS5 (remote DNS ATYP=3)
+s5, p5, s5seen = start_socks5_proxy()
+r5 = run_proxy('socks5', '127.0.0.1', p5, 'remote.internal', echo_port, payload=big)
+assert r5.returncode == 0 and r5.stdout == b'SSH-2.0-MockTarget\r\n' + big
+assert s5seen[0] == (3, 'remote.internal', echo_port), s5seen
+s5.close()
+
+# Test SOCKS5 with username/password auth (ok + fail)
+s5a, p5a, _ = start_socks5_proxy(require_auth=('u1', 'sec!'))
+r5_noauth = run_proxy('socks5', '127.0.0.1', p5a, 'remote.internal', echo_port)
+assert r5_noauth.returncode != 0 and 'SOCKS5 代理需要认证' in r5_noauth.stderr.decode()
+r5_bad = run_proxy('socks5', '127.0.0.1', p5a, 'remote.internal', echo_port, env={'FS_PROXY_USER': 'u1', 'FS_PROXY_PASS': 'wrong'})
+assert r5_bad.returncode != 0 and 'SOCKS5 代理认证失败' in r5_bad.stderr.decode()
+r5_ok = run_proxy('socks5', '127.0.0.1', p5a, 'remote.internal', echo_port, env={'FS_PROXY_USER': 'u1', 'FS_PROXY_PASS': 'sec!'})
+assert r5_ok.returncode == 0 and r5_ok.stdout == b'SSH-2.0-MockTarget\r\nhello-proxy\n'
+s5a.close()
+
+# Test SOCKS5 error reply mapping (REP=5 connection refused)
+s5e, p5e, _ = start_socks5_proxy(reject_rep=5)
+r5e = run_proxy('socks5', '127.0.0.1', p5e, 'remote.internal', 22)
+assert r5e.returncode != 0 and '目标拒绝连接' in r5e.stderr.decode()
+s5e.close()
+
+# Test SOCKS4a (remote domain)
+s4, p4, s4seen = start_socks4_proxy()
+r4 = run_proxy('socks4', '127.0.0.1', p4, 'remote4.internal', echo_port, env={'FS_PROXY_USER': 'me'})
+assert r4.returncode == 0 and r4.stdout == b'SSH-2.0-MockTarget\r\nhello-proxy\n'
+assert s4seen[0] == (4, 1, 'remote4.internal', echo_port, 'me'), s4seen
+s4.close()
+
+# Test hanging proxy times out cleanly
+hang = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+hang.bind(('127.0.0.1', 0)); hang.listen(1)
+hp_hang = hang.getsockname()[1]
+r_to = run_proxy('http', '127.0.0.1', hp_hang, 'example.invalid', 22, env={'FS_PROXY_TIMEOUT': '1'})
+hang.close()
+assert r_to.returncode != 0 and '代理握手超时' in r_to.stderr.decode(), r_to.stderr.decode()
+
+# Test connection refused reports clear error
+closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+closed.bind(('127.0.0.1', 0)); closed_port = closed.getsockname()[1]; closed.close()
+r_ref = run_proxy('socks5', '127.0.0.1', closed_port, 'example.invalid', 22)
+assert r_ref.returncode != 0 and '代理连接失败' in r_ref.stderr.decode(), r_ref.stderr.decode()
+
+echo_srv.close()
+print('ALL_PROXY_OK')
+PY
+check "built-in _proxy tunnel handles HTTP CONNECT, SOCKS5, SOCKS4a, IPv6, auth, timeout and errors" 'grep -qx ALL_PROXY_OK "$TEST_TMP/output"'
 
 # ---------------------------------------------------------------- 守护：改动即推送 / 即时删除 / 自动重载
 if command -v fswatch >/dev/null 2>&1; then

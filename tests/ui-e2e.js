@@ -67,10 +67,34 @@ async function openPage(query, width, height) {
 }
 
 (async () => {
-  // ---------------- 项目编辑：匹配规则标签组与删除路径 ----------------
+  // ---------------- 项目编辑：匹配规则标签组、删除路径与代理 ----------------
   const ed = await openPage('?mode=window', 1000, 1400);
+  check('配置代理的项目卡片显示协议徽章，未配置的不显示', await ed.ev(`(() => {
+    const yx = document.querySelector('.card[data-rule="youxiang"] .badge.proxy');
+    const pm = document.querySelector('.card[data-rule="pinme"] .badge.proxy');
+    return !!yx && yx.textContent === 'SOCKS5 代理' && yx.title === 'socks5://127.0.0.1:7890' && !pm;
+  })()`));
   await ed.ev(`document.querySelector('[data-act="edit"]').click()`);
   await sleep(300);
+  check('默认不使用代理且地址框禁用，切换协议后启用并自动识别粘贴协议', await ed.ev(`(() => {
+    const f = document.querySelector('form.editor');
+    const initOff = f.elements.proxy_type.value === '' && f.elements.proxy_addr.disabled;
+    f.elements.proxy_type.value = 'http';
+    f.elements.proxy_type.dispatchEvent(new Event('change', { bubbles: true }));
+    const enabled = !f.elements.proxy_addr.disabled;
+    f.elements.proxy_addr.value = 'socket://127.0.0.1:7890';
+    f.elements.proxy_addr.dispatchEvent(new Event('input', { bubbles: true }));
+    return initOff && enabled && f.elements.proxy_type.value === 'socks5' && f.elements.proxy_addr.value === '127.0.0.1:7890';
+  })()`));
+  check('选择协议但地址为空时阻止保存并提示', await ed.ev(`(() => {
+    const f = document.querySelector('form.editor');
+    f.elements.proxy_addr.value = '';
+    document.querySelector('[data-ed="save"]').click();
+    const msg = (document.getElementById('ed-err') || {}).textContent || '';
+    f.elements.proxy_type.value = 'http';
+    f.elements.proxy_addr.value = '127.0.0.1:7890';
+    return msg.includes('请填写代理地址');
+  })()`));
   check('匹配符输入框提供占位示例', await ed.ev(`(() => {
     const ph = (n) => (document.querySelector('form.editor [name="' + n + '"]') || {}).placeholder || '';
     return ph('exclude').includes('node_modules/**') && ph('include').includes('img/**') && ph('delete_paths').includes('runtime/**');
@@ -107,10 +131,18 @@ async function openPage(query, width, height) {
     document.querySelector('[data-ed="save"]').click();
   })()`);
   await sleep(300);
-  check('保存时同时提交排除和仅包含规则', await ed.ev(`(() => {
+  check('保存时同时提交排除、仅包含规则与代理配置', await ed.ev(`(() => {
     const args = (window.__fsMock.lastRuleSet || []).join(' ');
-    return args.includes('exclude=dist/**') && args.includes('include=src/**');
+    return args.includes('exclude=dist/**') && args.includes('include=src/**') && args.includes('proxy=http://127.0.0.1:7890');
   })()`));
+  await ed.ev(`(() => {
+    const f = document.querySelector('form.editor');
+    f.elements.proxy_type.value = '';
+    f.elements.proxy_type.dispatchEvent(new Event('change', { bubbles: true }));
+    document.querySelector('[data-ed="save"]').click();
+  })()`);
+  await sleep(300);
+  check('切回不使用代理时提交空 proxy', await ed.ev(`(window.__fsMock.lastRuleSet || []).includes('proxy=')`));
 
   // ---------------- 日志页（大窗口） ----------------
   const w = await openPage('?mode=window&route=history', 1000, 900);

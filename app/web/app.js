@@ -68,7 +68,25 @@
   const runKey = (r) => r ? [r.phase, r.trigger, r.percent, r.files_done, r.deleted, r.speed_bps, r.current_file, r.checked, r.check_total, r.eta_s,
     r.current_started_at ? Math.floor((S.now - r.current_started_at) / 1) : 0].join('|') : '';
   const lastKey = (l) => l ? [l.run_id, l.result, l.acked, l.summary].join('|') : '';
-  const ruleKey = (r) => [r.name, r.enabled, r.valid, r.delete, (r.delete_paths || []).join(','), r.local, r.remote, r.host, r.user, r.error, runKey(r.run), lastKey(r.last)].join('§');
+  const ruleKey = (r) => [r.name, r.enabled, r.valid, r.delete, (r.delete_paths || []).join(','), r.proxy, r.local, r.remote, r.host, r.user, r.error, runKey(r.run), lastKey(r.last)].join('§');
+  function parseProxy(raw) {
+    const s = (raw || '').trim();
+    if (!s) return { type: '', addr: '' };
+    const m = s.match(/^([a-z0-9]+):\/\/(.*)$/i);
+    if (!m) return { type: 'http', addr: s };
+    let t = m[1].toLowerCase();
+    if (t === 'socks' || t === 'socks5h' || t === 'socket') t = 'socks5';
+    else if (t === 'socks4a') t = 'socks4';
+    if (!['http', 'socks5', 'socks4'].includes(t)) return { type: 'http', addr: s };
+    return { type: t, addr: m[2].replace(/\/$/, '') };
+  }
+  function proxyBadge(raw) {
+    const p = parseProxy(raw);
+    if (!p.type || !p.addr) return null;
+    const cleanAddr = p.addr.includes('@') ? p.addr.slice(p.addr.lastIndexOf('@') + 1) : p.addr;
+    const label = p.type === 'http' ? 'HTTP' : p.type.toUpperCase();
+    return { text: `${label} 代理`, title: `${p.type}://${cleanAddr}` };
+  }
   function ruleDot(r) {
     if (r.run) return 'run';
     if (r.last && r.last.result === 'failed' && !r.last.acked) return 'bad';
@@ -291,10 +309,12 @@
 
   function statusCardHTML(r, detail) {
     const failed = r.last && r.last.result === 'failed' && !r.last.acked && !r.run;
+    const px = proxyBadge(r.proxy);
     return `<div class="card ${failed ? 'failed' : ''} ${r.enabled ? '' : 'disabled'}" data-rule="${esc(r.name)}">
       <div class="row"><span class="name ${detail ? '' : 'click'}" ${detail ? '' : 'data-act="edit"'}>${esc(r.name)}</span>
         ${r.enabled ? '' : '<span class="badge">已停用</span>'}
         ${r.delete ? '<span class="badge del">同步删除</span>' : ((r.delete_paths || []).length ? '<span class="badge del">部分删除</span>' : '')}
+        ${px ? `<span class="badge proxy" title="${esc(px.title)}">${esc(px.text)}</span>` : ''}
         ${r.valid ? '' : '<span class="badge del" title="' + esc(r.error) + '">配置有误</span>'}
       </div>
       <div class="path" title="${esc(r.local)} → ${esc(r.user)}@${esc(r.host)}:${esc(r.remote)}">${esc(home(r.local))} → ${esc(r.user)}@${esc(r.host)}:${esc(r.remote)}</div>
@@ -323,7 +343,8 @@
   function editorHTML(r, prefill) {
     const isNew = !r;
     if (isNew && prefill) r = Object.assign({}, prefill, { name: prefill.name + '-copy', run: null, last: null });
-    r = r || { name: '', enabled: true, local: '', remote: '', host: '', port: '22', user: '', key_file: '', delete: false, include: [], exclude: ['.git/**', 'node_modules/**', '.DS_Store'], delete_paths: [], extra: '', remote_owner: '' };
+    r = r || { name: '', enabled: true, local: '', remote: '', host: '', port: '22', user: '', key_file: '', proxy: '', delete: false, include: [], exclude: ['.git/**', 'node_modules/**', '.DS_Store'], delete_paths: [], extra: '', remote_owner: '' };
+    const px = parseProxy(r.proxy);
     return `<form class="editor card" onsubmit="return false">
       <div id="ed-err"></div>
       <div class="field"><label>名称</label><input type="text" name="name" value="${esc(r.name)}" placeholder="字母、数字、. _ -"></div>
@@ -336,6 +357,18 @@
       </div>
       <div class="field"><label>远端目录（绝对路径）</label><input type="text" name="remote" value="${esc(r.remote)}"></div>
       <div class="field"><label>SSH 私钥</label><div class="inline"><input type="text" name="key_file" value="${esc(r.key_file)}" placeholder="留空则使用 ssh-agent"><button class="btn" type="button" data-pick="file">选择…</button></div></div>
+      <div class="field"><label>代理（可选）</label>
+        <div class="inline proxy-row">
+          <select name="proxy_type" aria-label="代理协议">
+            <option value="" ${!px.type ? 'selected' : ''}>不使用代理</option>
+            <option value="http" ${px.type === 'http' ? 'selected' : ''}>HTTP</option>
+            <option value="socks5" ${px.type === 'socks5' ? 'selected' : ''}>SOCKS5</option>
+            <option value="socks4" ${px.type === 'socks4' ? 'selected' : ''}>SOCKS4</option>
+          </select>
+          <input type="text" name="proxy_addr" value="${esc(px.addr)}" placeholder="127.0.0.1:7890" spellcheck="false" ${px.type ? '' : 'disabled'}>
+        </div>
+        <div class="hint">仅对当前项目生效，支持 HTTP、SOCKS5、SOCKS4，例如 127.0.0.1:7890（如需认证可写 用户名:密码@地址:端口）</div>
+      </div>
       <div class="field">
         <div class="tabs pattern-tabs" role="tablist" aria-label="文件匹配规则">
           <button class="on" type="button" id="ed-tab-exclude" data-pattern-tab="exclude" role="tab" aria-selected="true" aria-controls="ed-panel-exclude">排除</button>
@@ -373,11 +406,18 @@
   function formValues(f) {
     const v = (n) => f.elements[n].value.trim();
     const list = (n) => v(n).split(/[\n,]/).map((s) => s.trim()).filter(Boolean).join(', ');
+    const pt = f.elements.proxy_type.value;
+    const pa = v('proxy_addr');
+    let proxy = '';
+    if (pt) {
+      if (!pa) return { name: v('name'), error: '已选择代理协议，请填写代理地址（例如 127.0.0.1:7890）' };
+      proxy = /^[a-z0-9]+:\/\//i.test(pa) ? pa : `${pt}://${pa}`;
+    }
     return {
       name: v('name'),
       kv: {
         enabled: f.elements.enabled.checked ? 'true' : 'false', local: v('local'), remote: v('remote'), host: v('host'),
-        port: v('port') === '22' ? '' : v('port'), user: v('user'), key_file: v('key_file'),
+        port: v('port') === '22' ? '' : v('port'), user: v('user'), key_file: v('key_file'), proxy,
         delete: f.elements.delete.checked ? 'true' : 'false', exclude: list('exclude'), include: list('include'),
         delete_paths: list('delete_paths'),
         remote_owner: v('remote_owner'), extra: v('extra'),
@@ -404,6 +444,21 @@
       const on = e.target.checked;
       $('#ed-delwarn').style.display = on ? 'block' : 'none';
       $('#ed-delpaths').style.display = on ? 'none' : 'block';
+    });
+    f.elements.proxy_type.addEventListener('change', (e) => {
+      const on = !!e.target.value;
+      f.elements.proxy_addr.disabled = !on;
+      if (on) f.elements.proxy_addr.focus();
+    });
+    f.elements.proxy_addr.addEventListener('input', (e) => {
+      const m = e.target.value.trim().match(/^(http|socks5h?|socks4a?|socks|socket):\/\/(.+)$/i);
+      if (!m) return;
+      let t = m[1].toLowerCase();
+      if (t === 'socks' || t === 'socks5h' || t === 'socket') t = 'socks5';
+      else if (t === 'socks4a') t = 'socks4';
+      f.elements.proxy_type.value = t;
+      f.elements.proxy_addr.value = m[2];
+      f.elements.proxy_addr.disabled = false;
     });
     f.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', async () => {
       const folder = b.dataset.pick === 'folder';
@@ -442,8 +497,9 @@
         if (r.code === 0) { toast('已删除'); call('refresh'); go('projects'); } else err(outMsg(r));
         return;
       }
-      const { name, kv } = formValues(f);
+      const { name, kv, error } = formValues(f);
       if (!name) { err('请填写名称'); return; }
+      if (error) { err(error); return; }
       if (kv.delete === 'true' && !(orig && orig.delete)) {
         if (!confirm('确认开启"同步删除远端文件"？\n本地删除的文件会在远端直接删除，不可恢复。')) return;
       }
@@ -871,11 +927,11 @@
         version: '2.4.1', update: { state: params.get('update') === 'new' ? 'available' : 'latest', version: '2.4.2', current: '2.4.1', progress: 0, message: '', installable: params.get('update') !== 'local' },
         global: { debounce: '0.5', watch_ignore: '.git node_modules .idea .DS_Store' }, settings: this._settings || { overlayDelay: 2, overlayCorner: 'bottomRight', overlayEnabled: true },
         rules: [
-          { name: 'pinme', enabled: true, valid: true, delete: false, local: '/Users/me/www/PinMe/meal.server', remote: '/data/www/pinme', host: 'pinme.example.com', user: 'deploy', port: '22', key_file: '', include: [], exclude: ['.git/**', 'runtime/**', 'vendor/**', 'storage/logs/**'], delete_paths: ['public/assets'], extra: '', remote_owner: '',
+          { name: 'pinme', enabled: true, valid: true, delete: false, local: '/Users/me/www/PinMe/meal.server', remote: '/data/www/pinme', host: 'pinme.example.com', user: 'deploy', port: '22', key_file: '', proxy: '', include: [], exclude: ['.git/**', 'runtime/**', 'vendor/**', 'storage/logs/**'], delete_paths: ['public/assets'], extra: '', remote_owner: '',
             run: { phase: 'transferring', trigger: 'full', percent: Math.min(99, Math.floor(el * 7) % 100), files_done: 132 + Math.floor(el), deleted: 0, speed_bps: 4404019, eta_s: 20, checked: 2140, check_total: 3150, current_file: 'public/assets/app.3f9c.js', current_started_at: now - 7, started_at: now - 30 }, last: null },
-          { name: 'youxiang', enabled: true, valid: true, delete: true, local: '/Users/me/www/youxiang', remote: '/var/www/youxiang', host: 'yx.example.com', user: 'root', port: '22', key_file: '~/.ssh/id_ed25519', include: [], exclude: ['.git/**'], extra: '', remote_owner: 'www:www',
+          { name: 'youxiang', enabled: true, valid: true, delete: true, local: '/Users/me/www/youxiang', remote: '/var/www/youxiang', host: 'yx.example.com', user: 'root', port: '22', key_file: '~/.ssh/id_ed25519', proxy: 'socks5://127.0.0.1:7890', include: [], exclude: ['.git/**'], extra: '', remote_owner: 'www:www',
             run: null, last: { run_id: 'a', result: 'failed', acked: false, error: 'SSH 连接中断（退出码 255）', finished_at: now - 120, trigger: 'change', summary: '失败' } },
-          { name: 'blog', enabled: false, valid: true, delete: false, local: '/Users/me/www/blog', remote: '/srv/blog', host: 'blog.example.com', user: 'me', port: '22', key_file: '', include: [], exclude: [], extra: '', remote_owner: '',
+          { name: 'blog', enabled: false, valid: true, delete: false, local: '/Users/me/www/blog', remote: '/srv/blog', host: 'blog.example.com', user: 'me', port: '22', key_file: '', proxy: '', include: [], exclude: [], extra: '', remote_owner: '',
             run: null, last: { run_id: 'b', result: 'ok', acked: true, summary: '同步 3 个文件', finished_at: now - 4000, trigger: 'change' } },
         ],
       };

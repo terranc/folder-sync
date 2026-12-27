@@ -104,6 +104,7 @@ svg.i { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-widt
 .path { color: var(--sub); font-size: 12px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--line); color: var(--sub); white-space: nowrap; }
 .badge.del { background: #fff1db; color: var(--warn); }
+.badge.proxy { background: var(--accent-soft); color: var(--accent); }
 @media (prefers-color-scheme: dark) { .badge.del { background: #4a3a1c; } }
 .status { margin-top: 8px; font-size: 12px; color: var(--sub); }
 .status.bad { color: var(--bad); }
@@ -157,10 +158,12 @@ svg.i { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-widt
 .field .hint { color: var(--sub); font-size: 11px; margin-top: 3px; }
 .field input[type=text], .field input[type=number], .field textarea, .field select {
   width: 100%; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--text); font: inherit; -webkit-user-select: text; outline: none; }
-.field input:focus, .field textarea:focus { border-color: var(--accent); }
+.field input:focus, .field textarea:focus, .field select:focus { border-color: var(--accent); }
+.field input:disabled { opacity: .5; cursor: default; }
 .field textarea { min-height: 64px; resize: none; overflow-y: hidden; font-family: ui-monospace, Menlo, monospace; font-size: 12px; line-height: 18px; }
 .inline { display: flex; gap: 6px; }
 .inline input { flex: 1; }
+.proxy-row select { width: 132px; flex: none; }
 .cols { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 10px; }
 .switch { display: flex; align-items: center; gap: 8px; }
 .switch label { margin: 0; font-weight: 400; }
