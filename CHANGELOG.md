@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.1] - 2026-12-28
+
+### Fixed
+
+- 修复 `fswatch --exclude` 漏传 `-E` 扩展正则参数导致 `watch_ignore` 失效的问题，大幅消除被忽略目录触发的「无变化」空跑与误触批量全量同步。
+- 修复多项目并发同步或守护启动重载时共享 `pat.$$` 临时目录导致的 `No such file or directory` 竞态错误及排除规则丢失风险，改为每次规则加载独立 `mktemp -d`。
+- 修复排除规则中不带 `/**`（如 `/.claude`、`/sub/dir/`）的目录在增量 `--files-from` 推送时子文件穿透上传的问题。
+- 清理 OpenSSH 报错摘要末尾残留的 `\r` 回车符，避免日志换行错位。
+
+### Changed
+
+- 监听阶段自动合并项目的无通配符排除目录（无 `!` 重新包含时）下推至 `fswatch`，并对普通文件过滤纯元数据/属性变动事件；增量同步在建立 SSH 连接前按规则预过滤清单，全被排除时直接跳过。
+- `.git` 监听改为跳过普通 `git commit`（含 amend/initial）及无实际变动的元数据触发，仅在切分支、merge、reset、pull、rebase 等改写工作区的操作时触发全量同步。
+- 新增日志文件体积控制：`folder-sync.log` 与 `folder-sync.err.log` 超过 2 MB 时就地截断保留最新 5,000 行（保持原 inode，不影响后台守护写入）。
+
 ## [2.7.0] - 2026-12-27
 
 ### Added
